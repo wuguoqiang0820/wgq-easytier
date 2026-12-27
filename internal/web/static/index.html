@@ -4,348 +4,456 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>wgq-easytier — 独立账号 EasyTier 内网共享工作台</title>
+  <link rel="stylesheet" href="./vendor/tokens.css" />
+  <link rel="stylesheet" href="./vendor/workbench.css" />
   <link rel="stylesheet" href="./style.css" />
 </head>
 <body>
-  <div class="et-shell">
-    <header class="et-header">
-      <div class="et-brand">
-        <div class="et-logo">ET</div>
-        <div>
-          <h1>wgq-easytier <span>v0.1</span></h1>
-          <p class="et-sub">EasyTier 远程 SSH 部署 · 独立账号登录（不复用 DSH）· SSH 独占注册管理员 · 全网共享</p>
+  <div class="wb-shell">
+    <header class="wb-header">
+      <div class="wb-header-inner">
+        <div class="wb-row">
+          <span class="et-brand-logo" aria-hidden="true">
+            <svg width="28" height="28" viewBox="0 0 64 64" fill="none">
+              <rect width="64" height="64" rx="14" fill="currentColor" opacity="0.14"/>
+              <circle cx="18" cy="20" r="6" fill="currentColor"/>
+              <circle cx="46" cy="20" r="6" fill="currentColor"/>
+              <circle cx="32" cy="46" r="6" fill="currentColor"/>
+              <path d="M23 22L41 22M21 25L29 41M43 25L35 41" stroke="currentColor" stroke-width="3.5" stroke-linecap="round"/>
+            </svg>
+          </span>
+          <div>
+            <div class="wb-row">
+              <span class="wb-strong">wgq-easytier</span>
+              <span class="wb-badge wb-badge-info">独立账号 · 不复用 DSH</span>
+            </div>
+            <div class="wb-xs wb-muted">SSH 远程部署 · SSH 独占管理员注册 · 全网共享 EasyTier 内网</div>
+          </div>
+        </div>
+        <div class="wb-actions">
+          <button type="button" class="wb-btn wb-btn-xs" id="btn-theme-toggle">深色</button>
+          <button type="button" class="wb-btn wb-btn-primary wb-btn-xs" id="btn-open-login">+ 独立账号登录</button>
         </div>
       </div>
-      <nav class="et-tabs" role="tablist">
-        <button class="et-tab active" data-tab="mesh">共享内网</button>
-        <button class="et-tab" data-tab="deploy">SSH 远程部署</button>
-        <button class="et-tab" data-tab="regadmin">SSH 注册管理员</button>
-        <button class="et-tab" data-tab="admin">服务器与成员管理</button>
-      </nav>
     </header>
 
-    <div id="toast" class="et-toast hidden"></div>
+    <main class="wb-main">
+      <!-- 4-Card Operational Overview Hero Strip -->
+      <section class="wb-hero-grid" aria-label="运行总览">
+        <div class="wb-hero-card">
+          <div class="wb-hero-top">
+            <span class="wb-hero-label">本地内核服务</span>
+            <span class="wb-dot is-ok is-pulse" id="hero-core-dot"></span>
+          </div>
+          <div class="wb-hero-val" id="hero-core-val">运行中</div>
+          <div class="wb-hero-sub wb-mono" id="hero-core-sub">wgq-easytier-etdeck</div>
+        </div>
+        <div class="wb-hero-card wb-hero-clickable" id="hero-card-servers">
+          <div class="wb-hero-top">
+            <span class="wb-hero-label">独立登录服务器</span>
+            <span class="wb-badge wb-badge-info">独立鉴权</span>
+          </div>
+          <div class="wb-hero-val wb-mono" id="hero-srv-count">0</div>
+          <div class="wb-hero-sub" id="hero-srv-sub">点击登录远程 EasyTier Hub</div>
+        </div>
+        <div class="wb-hero-card">
+          <div class="wb-hero-top">
+            <span class="wb-hero-label">共享内网隧道</span>
+            <span class="wb-dot is-subtle" id="hero-mesh-dot"></span>
+          </div>
+          <div class="wb-hero-val wb-mono" id="hero-mesh-val">未加入</div>
+          <div class="wb-hero-sub" id="hero-mesh-sub">支持 TUN 全网 / No-TUN 转发</div>
+        </div>
+        <div class="wb-hero-card">
+          <div class="wb-hero-top">
+            <span class="wb-hero-label">内网直连拓扑</span>
+            <span class="wb-badge wb-badge-ok" id="hero-p2p-badge">P2P 0</span>
+          </div>
+          <div class="wb-hero-val wb-mono" id="hero-peer-val">0 节点</div>
+          <div class="wb-hero-sub">UDP / IPv6 优先打洞直通</div>
+        </div>
+      </section>
 
-    <main class="et-main">
-      <!-- TAB 1: Shared Mesh & Independent Account Login -->
-      <section class="et-pane active" id="pane-mesh">
-        <div class="et-grid-2">
-          <div class="et-card">
-            <h2>独立账号登录远程服务器</h2>
-            <p class="et-hint">完全独立于 DSH 账号体系。输入远程 EasyTier Hub 地址与独立账号密码，登录即可接入共享整个 EasyTier 内网。</p>
-            <form id="login-form" class="et-form">
-              <label>远程服务器地址（支持 host 或 host:18500）
-                <input name="endpoint" placeholder="例如 1.2.3.4:18500" required />
-              </label>
-              <div class="et-row">
-                <label>独立账号用户名
-                  <input name="username" placeholder="admin 或成员用户名" required />
-                </label>
-                <label>密码
-                  <input name="password" type="password" placeholder="账号密码" required />
+      <!-- Segmented Pill Navigation -->
+      <div class="wb-topbar">
+        <div class="wb-seg-tabs" role="tablist">
+          <button type="button" class="wb-seg-tab is-active" data-tab="mesh">
+            共享内网 <span class="wb-pill" id="tab-pill-servers">0</span>
+          </button>
+          <button type="button" class="wb-seg-tab" data-tab="deploy">SSH 远程部署</button>
+          <button type="button" class="wb-seg-tab" data-tab="regadmin">SSH 注册管理员</button>
+          <button type="button" class="wb-seg-tab" data-tab="admin">服务器与成员管理</button>
+        </div>
+        <button type="button" class="wb-btn wb-btn-xs" id="btn-refresh-all">刷新状态</button>
+      </div>
+
+      <!-- TAB 1: Shared Mesh -->
+      <section class="et-pane is-active wb-stack" id="pane-mesh">
+        <div id="server-empty" class="wb-card wb-center">
+          <div class="wb-strong">尚未登录任何远程 EasyTier 服务器</div>
+          <p class="wb-muted wb-xs">点击右上角「+ 独立账号登录」接入已有服务器，或切换到「SSH 远程部署」部署新服务器。</p>
+          <button type="button" class="wb-btn wb-btn-primary" id="btn-empty-login">+ 独立账号登录服务器</button>
+        </div>
+
+        <div id="server-cards" class="wb-card-grid wb-hidden"></div>
+
+        <div id="active-mesh-panel" class="wb-card wb-detail-panel wb-hidden">
+          <div class="wb-detail-banner">
+            <div class="wb-toolbar">
+              <div>
+                <div class="wb-row">
+                  <span class="wb-dot is-subtle" id="active-dot"></span>
+                  <span class="wb-strong" id="active-title">-</span>
+                  <span class="wb-badge wb-badge-info" id="active-role-badge">成员</span>
+                </div>
+                <div class="wb-xs wb-muted wb-mono wb-break" id="active-meta">-</div>
+              </div>
+              <div class="wb-actions">
+                <button type="button" class="wb-btn wb-btn-primary" id="btn-join-mesh">加入共享内网</button>
+                <button type="button" class="wb-btn wb-btn-danger wb-hidden" id="btn-leave-mesh">断开内网</button>
+                <button type="button" class="wb-btn wb-btn-xs" id="btn-refresh-topo">刷新拓扑</button>
+                <button type="button" class="wb-btn wb-btn-danger wb-btn-xs" id="btn-delete-server">移除</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="wb-stats">
+            <div class="wb-stat">
+              <div class="wb-xs wb-muted">共享内网名称</div>
+              <div class="wb-stat-val wb-mono" id="stat-net">-</div>
+            </div>
+            <div class="wb-stat">
+              <div class="wb-xs wb-muted">本机虚拟 IP</div>
+              <div class="wb-stat-val wb-mono" id="stat-vip">DHCP</div>
+            </div>
+            <div class="wb-stat">
+              <div class="wb-xs wb-muted">在线成员节点</div>
+              <div class="wb-stat-val wb-mono" id="stat-peers">0</div>
+            </div>
+            <div class="wb-stat">
+              <div class="wb-xs wb-muted">P2P 打洞直连</div>
+              <div class="wb-stat-val wb-mono" id="stat-p2p">0 / 0</div>
+            </div>
+          </div>
+
+          <div class="wb-subtabs">
+            <button type="button" class="wb-subtab is-active" data-mesh-sub="topo">共享内网拓扑</button>
+            <button type="button" class="wb-subtab" data-mesh-sub="prefs">本机接入与子网共享</button>
+            <button type="button" class="wb-subtab" data-mesh-sub="logs">本机运行日志</button>
+          </div>
+
+          <div class="et-subpane is-active" id="mesh-sub-topo">
+            <div class="wb-table-wrap wb-scroll-table">
+              <table class="wb-table">
+                <thead>
+                  <tr>
+                    <th>成员设备</th>
+                    <th>虚拟 IP</th>
+                    <th>链路模式</th>
+                    <th>延迟 (ms)</th>
+                    <th>NAT 类型</th>
+                    <th>协议</th>
+                    <th>收 / 发流量</th>
+                  </tr>
+                </thead>
+                <tbody id="topo-tbody">
+                  <tr><td colspan="7" class="wb-center wb-muted">暂无拓扑数据</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="et-subpane" id="mesh-sub-prefs">
+            <form id="prefs-form" class="wb-stack">
+              <div class="wb-subcard wb-row wb-between">
+                <div>
+                  <div class="wb-strong">无 TUN 免管理员权限模式 (No-TUN)</div>
+                  <div class="wb-xs wb-muted">关闭时使用虚拟网卡共享整个 EasyTier 内网；开启时免管理员权限，配合下方端口转发使用。</div>
+                </div>
+                <label class="et-switch-wrap">
+                  <input type="checkbox" name="localNoTun" class="wb-hidden" />
+                  <span class="wb-switch" data-switch-for="localNoTun"><span class="wb-switch-thumb"></span></span>
                 </label>
               </div>
-              <label>备注名（可选）
-                <input name="name" placeholder="例如 公司主中继 / 家里内网" />
-              </label>
-              <button type="submit" class="et-btn et-btn-primary">登录并接入</button>
+              <div class="wb-field">
+                <label class="wb-label">本机向外共享的局域网子网 CIDR（逗号分隔，如 192.168.1.0/24）</label>
+                <input class="wb-input wb-mono" name="localProxyCidrs" placeholder="留空仅共享本机虚拟 IP" />
+              </div>
+              <div class="wb-field">
+                <label class="wb-label">本地端口转发规则（每行一条：tcp,127.0.0.1:13389,10.144.0.10:3389,备注）</label>
+                <textarea class="wb-textarea wb-mono" name="localPortForwards" rows="3" placeholder="tcp,127.0.0.1:13389,10.144.0.10:3389,win-rdp"></textarea>
+              </div>
+              <div class="wb-actions">
+                <button type="submit" class="wb-btn wb-btn-primary">保存本机接入偏好</button>
+              </div>
             </form>
           </div>
 
-          <div class="et-card">
-            <div class="et-card-head">
-              <h2>已接入的 EasyTier 服务器</h2>
-              <button class="et-btn et-btn-ghost" id="btn-refresh-servers">刷新</button>
+          <div class="et-subpane" id="mesh-sub-logs">
+            <div class="wb-term">
+              <div class="wb-term-bar">
+                <div class="wb-row">
+                  <span class="wb-term-dots"><i class="is-r"></i><i class="is-y"></i><i class="is-g"></i></span>
+                  <span class="wb-term-title">easytier-core · local</span>
+                </div>
+              </div>
+              <pre class="wb-term-body is-tall" id="local-logs">尚未启动本地 EasyTier 实例。</pre>
             </div>
-            <div id="server-list" class="et-list"></div>
-          </div>
-        </div>
-
-        <div class="et-card" id="active-mesh-card">
-          <div class="et-card-head">
-            <div>
-              <h2 id="active-server-title">请先登录并选择一台服务器</h2>
-              <p class="et-hint" id="active-server-meta">登录后点击「加入共享内网」即可与同服务器所有授权成员 P2P 打洞直通共享整个 EasyTier 内网。</p>
-            </div>
-            <div class="et-actions">
-              <button class="et-btn et-btn-primary" id="btn-join-mesh" disabled>加入共享内网</button>
-              <button class="et-btn et-btn-danger" id="btn-leave-mesh" disabled>断开内网</button>
-              <button class="et-btn et-btn-ghost" id="btn-refresh-topo" disabled>刷新拓扑</button>
-            </div>
-          </div>
-
-          <div class="et-grid-2 et-mt">
-            <div>
-              <h3>本机接入选项</h3>
-              <form id="prefs-form" class="et-form">
-                <label class="et-check">
-                  <input type="checkbox" name="localNoTun" />
-                  <span>使用无 TUN 模式（免管理员权限，需配合下方端口转发使用；取消勾选则共享完整虚拟内网）</span>
-                </label>
-                <label>本机向外共享的局域网子网 CIDR（逗号分隔，如 192.168.1.0/24）
-                  <input name="localProxyCidrs" placeholder="留空表示仅共享本机虚拟 IP" />
-                </label>
-                <label>本地端口转发（仅无 TUN 或定向映射，每行一条：tcp,127.0.0.1:13389,10.144.0.10:3389）
-                  <textarea name="localPortForwards" rows="2" placeholder="tcp,127.0.0.1:13389,10.144.0.10:3389"></textarea>
-                </label>
-                <button type="submit" class="et-btn">保存本机偏好</button>
-              </form>
-            </div>
-            <div>
-              <h3>本机 EasyTier 实时日志</h3>
-              <pre id="local-logs" class="et-terminal">尚未启动本地 EasyTier 实例。</pre>
-            </div>
-          </div>
-
-          <h3 class="et-mt">共享内网在线成员与直连拓扑</h3>
-          <div class="et-table-wrap">
-            <table class="et-table">
-              <thead>
-                <tr>
-                  <th>成员设备</th>
-                  <th>虚拟 IP</th>
-                  <th>连接模式</th>
-                  <th>延迟 (ms)</th>
-                  <th>NAT 类型</th>
-                  <th>传输协议</th>
-                  <th>收 / 发流量</th>
-                </tr>
-              </thead>
-              <tbody id="topo-tbody">
-                <tr><td colspan="7" class="et-empty">暂无拓扑数据</td></tr>
-              </tbody>
-            </table>
           </div>
         </div>
       </section>
 
       <!-- TAB 2: SSH Remote Deploy -->
-      <section class="et-pane" id="pane-deploy">
-        <div class="et-card">
-          <h2>通过 SSH 部署远程 EasyTier 服务端 + 独立控制面</h2>
-          <p class="et-hint">部署前自动执行只读探查；自动安装 <code>easytier-server.service</code>（TCP/UDP/WS 中继与引导）和 <code>easytier-hub.service</code>（HTTPS 独立账号控制面），并可顺带通过当前 SSH 通道注册初始管理员。</p>
-          <form id="deploy-form" class="et-form">
-            <div class="et-row-3">
-              <label>服务器地址 (Host/IP)
-                <input name="host" placeholder="例如 1.2.3.4" required />
-              </label>
-              <label>SSH 端口
-                <input name="sshPort" type="number" value="22" />
-              </label>
-              <label>SSH 用户名
-                <input name="sshUser" value="root" />
+      <section class="et-pane wb-stack" id="pane-deploy">
+        <div class="wb-card">
+          <div class="wb-card-head">
+            <div>
+              <div class="wb-strong">通过 SSH 部署远程 EasyTier 服务端 + 独立控制面 Hub</div>
+              <div class="wb-xs wb-muted">自动只读探查环境、推送 easytier-core / easytier-cli / etdeck，安装 systemd 服务并放行端口。</div>
+            </div>
+          </div>
+          <form id="deploy-form" class="wb-stack">
+            <div class="wb-grid-3">
+              <div class="wb-field"><label class="wb-label">服务器地址 (Host / IP)</label><input class="wb-input wb-mono" name="host" placeholder="1.2.3.4" required /></div>
+              <div class="wb-field"><label class="wb-label">SSH 端口</label><input class="wb-input wb-mono" name="sshPort" type="number" value="22" /></div>
+              <div class="wb-field"><label class="wb-label">SSH 用户名</label><input class="wb-input" name="sshUser" value="root" /></div>
+            </div>
+            <div class="wb-grid-2">
+              <div class="wb-field"><label class="wb-label">SSH 密码（私钥登录可留空）</label><input class="wb-input" name="sshPassword" type="password" /></div>
+              <div class="wb-field"><label class="wb-label">sudo 密码（非 root 且需要时）</label><input class="wb-input" name="sudoPassword" type="password" placeholder="默认复用 SSH 密码" /></div>
+            </div>
+            <div class="wb-field">
+              <div class="wb-row wb-between">
+                <label class="wb-label">SSH 私钥（可选，支持 .pem / OpenSSH / PKCS#8）</label>
+                <div class="wb-actions">
+                  <input type="file" id="deploy-key-file" class="wb-hidden" />
+                  <button type="button" class="wb-btn wb-btn-xs" id="btn-deploy-pick-key">选择私钥文件</button>
+                </div>
+              </div>
+              <textarea class="wb-textarea wb-mono" name="sshKey" rows="3" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea>
+              <div class="wb-xs wb-muted wb-mono" id="deploy-key-info"></div>
+            </div>
+            <div class="wb-grid-3">
+              <div class="wb-field"><label class="wb-label">私钥口令</label><input class="wb-input" name="sshKeyPass" type="password" /></div>
+              <div class="wb-field"><label class="wb-label">Hub HTTPS 端口</label><input class="wb-input wb-mono" name="hubPort" type="number" value="18500" /></div>
+              <div class="wb-field"><label class="wb-label">EasyTier TCP/UDP 端口</label><input class="wb-input wb-mono" name="relayPort" type="number" value="11010" /></div>
+            </div>
+            <div class="wb-grid-3">
+              <div class="wb-field"><label class="wb-label">EasyTier WS 端口</label><input class="wb-input wb-mono" name="wsPort" type="number" value="11011" /></div>
+              <div class="wb-field"><label class="wb-label">虚拟内网 CIDR</label><input class="wb-input wb-mono" name="networkCidr" value="10.144.0.0/24" /></div>
+              <div class="wb-field"><label class="wb-label">服务端网关 IP</label><input class="wb-input wb-mono" name="serverIpv4" value="10.144.0.1/24" /></div>
+            </div>
+            <div class="wb-grid-3">
+              <div class="wb-field"><label class="wb-label">共享内网名称（留空随机）</label><input class="wb-input wb-mono" name="networkName" placeholder="wgq_mesh_team" /></div>
+              <div class="wb-field"><label class="wb-label">初始管理员账号（经 SSH 注册）</label><input class="wb-input" name="adminUser" placeholder="admin" /></div>
+              <div class="wb-field"><label class="wb-label">初始管理员密码（至少 6 位）</label><input class="wb-input" name="adminPass" type="password" /></div>
+            </div>
+            <div class="wb-subcard wb-row wb-between">
+              <div>
+                <div class="wb-strong">强制覆盖已有部署</div>
+                <div class="wb-xs wb-muted">默认遇到已有部署会拒绝修改，仅确认重装时开启。</div>
+              </div>
+              <label class="et-switch-wrap">
+                <input type="checkbox" name="force" class="wb-hidden" />
+                <span class="wb-switch" data-switch-for="force"><span class="wb-switch-thumb"></span></span>
               </label>
             </div>
-            <div class="et-row">
-              <label>SSH 密码（密码登录时填写）
-                <input name="sshPassword" type="password" placeholder="使用私钥时可留空" />
-              </label>
-              <label>sudo 密码（非 root 且 sudo 需密码时填写）
-                <input name="sudoPassword" type="password" placeholder="默认复用 SSH 密码" />
-              </label>
-            </div>
-            <label>SSH 私钥内容（可选，支持 .pem / OpenSSH / PKCS#8）
-              <textarea name="sshKey" rows="3" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea>
-            </label>
-            <div class="et-row-3">
-              <label>私钥口令（加密私钥）
-                <input name="sshKeyPass" type="password" />
-              </label>
-              <label>Hub HTTPS 端口
-                <input name="hubPort" type="number" value="18500" />
-              </label>
-              <label>EasyTier TCP/UDP 端口
-                <input name="relayPort" type="number" value="11010" />
-              </label>
-            </div>
-            <div class="et-row-3">
-              <label>EasyTier WS 端口
-                <input name="wsPort" type="number" value="11011" />
-              </label>
-              <label>共享内网 CIDR
-                <input name="networkCidr" value="10.144.0.0/24" />
-              </label>
-              <label>服务端网关虚拟 IP
-                <input name="serverIpv4" value="10.144.0.1/24" />
-              </label>
-            </div>
-            <div class="et-row-3">
-              <label>共享内网名（留空自动随机）
-                <input name="networkName" placeholder="例如 wgq_mesh_team" />
-              </label>
-              <label>初始管理员账号（经 SSH 注册）
-                <input name="adminUser" placeholder="例如 admin" />
-              </label>
-              <label>初始管理员密码（至少 6 位）
-                <input name="adminPass" type="password" placeholder="部署时同步注册" />
-              </label>
-            </div>
-            <label class="et-check">
-              <input type="checkbox" name="force" />
-              <span>强制覆盖已有部署（仅在确认重复部署时勾选）</span>
-            </label>
-            <div class="et-actions">
-              <button type="button" class="et-btn" id="btn-ssh-scan">只读探查环境</button>
-              <button type="submit" class="et-btn et-btn-primary">开始 SSH 部署</button>
-              <button type="button" class="et-btn et-btn-danger" id="btn-ssh-uninstall">SSH 卸载回收</button>
+            <div class="wb-actions">
+              <button type="button" class="wb-btn" id="btn-ssh-scan">只读探查环境</button>
+              <button type="submit" class="wb-btn wb-btn-primary">开始 SSH 部署</button>
+              <button type="button" class="wb-btn wb-btn-danger" id="btn-ssh-uninstall">SSH 卸载回收</button>
             </div>
           </form>
-          <pre id="deploy-output" class="et-terminal et-mt">等待操作...</pre>
+        </div>
+
+        <div class="wb-term">
+          <div class="wb-term-bar">
+            <div class="wb-row">
+              <span class="wb-term-dots"><i class="is-r"></i><i class="is-y"></i><i class="is-g"></i></span>
+              <span class="wb-term-title">ssh-deploy</span>
+            </div>
+          </div>
+          <pre class="wb-term-body is-tall" id="deploy-output">等待操作...</pre>
         </div>
       </section>
 
       <!-- TAB 3: SSH-Only Admin Registration -->
-      <section class="et-pane" id="pane-regadmin">
-        <div class="et-card">
-          <h2>通过 SSH 连接注册管理员账号</h2>
-          <div class="et-banner">
-            <strong>安全边界：</strong>远程 Hub HTTPS 接口刻意屏蔽了管理员注册与提权接口。只有拥有目标服务器 SSH 权限的操作者，才能在此通过 SSH 通道注册 <code>admin</code> 管理员账号。
+      <section class="et-pane wb-stack" id="pane-regadmin">
+        <div class="wb-card">
+          <div class="wb-alert wb-alert-warn">
+            <strong>安全边界：</strong>管理员账号 (<code>admin</code>) 仅允许通过目标服务器 SSH 连接注册。远程 Hub HTTPS 接口刻意禁止创建或提权管理员。
           </div>
-          <form id="regadmin-form" class="et-form">
-            <div class="et-row-3">
-              <label>远程服务器地址
-                <input name="host" placeholder="1.2.3.4" required />
-              </label>
-              <label>SSH 端口
-                <input name="sshPort" type="number" value="22" />
-              </label>
-              <label>SSH 用户名
-                <input name="sshUser" value="root" />
-              </label>
+          <form id="regadmin-form" class="wb-stack">
+            <div class="wb-grid-3">
+              <div class="wb-field"><label class="wb-label">远程服务器地址</label><input class="wb-input wb-mono" name="host" placeholder="1.2.3.4" required /></div>
+              <div class="wb-field"><label class="wb-label">SSH 端口</label><input class="wb-input wb-mono" name="sshPort" type="number" value="22" /></div>
+              <div class="wb-field"><label class="wb-label">SSH 用户名</label><input class="wb-input" name="sshUser" value="root" /></div>
             </div>
-            <div class="et-row">
-              <label>SSH 密码
-                <input name="sshPassword" type="password" />
-              </label>
-              <label>SSH 私钥（可选）
-                <textarea name="sshKey" rows="2" placeholder="-----BEGIN ... PRIVATE KEY-----"></textarea>
-              </label>
+            <div class="wb-grid-2">
+              <div class="wb-field"><label class="wb-label">SSH 密码</label><input class="wb-input" name="sshPassword" type="password" /></div>
+              <div class="wb-field"><label class="wb-label">SSH 私钥（可选）</label><textarea class="wb-textarea wb-mono" name="sshKey" rows="2" placeholder="-----BEGIN ... PRIVATE KEY-----"></textarea></div>
             </div>
-            <div class="et-row-3">
-              <label>新管理员用户名
-                <input name="username" placeholder="例如 opsadmin" required />
-              </label>
-              <label>新管理员密码（至少 6 位）
-                <input name="password" type="password" required />
-              </label>
-              <label>角色
-                <select name="role">
+            <div class="wb-grid-3">
+              <div class="wb-field"><label class="wb-label">新账号用户名</label><input class="wb-input" name="username" placeholder="opsadmin" required /></div>
+              <div class="wb-field"><label class="wb-label">新账号密码（至少 6 位）</label><input class="wb-input" name="password" type="password" minlength="6" required /></div>
+              <div class="wb-field">
+                <label class="wb-label">角色</label>
+                <select class="wb-select" name="role">
                   <option value="admin" selected>管理员 (admin · 可配置服务器)</option>
                   <option value="user">普通成员 (user · 共享内网)</option>
                 </select>
-              </label>
+              </div>
             </div>
-            <button type="submit" class="et-btn et-btn-primary">通过 SSH 注册并自动登录</button>
+            <div class="wb-actions">
+              <button type="submit" class="wb-btn wb-btn-primary">通过 SSH 注册并自动登录</button>
+            </div>
           </form>
-          <pre id="regadmin-output" class="et-terminal et-mt">等待注册操作...</pre>
+        </div>
+
+        <div class="wb-term">
+          <div class="wb-term-bar">
+            <div class="wb-row">
+              <span class="wb-term-dots"><i class="is-r"></i><i class="is-y"></i><i class="is-g"></i></span>
+              <span class="wb-term-title">ssh-register-admin</span>
+            </div>
+          </div>
+          <pre class="wb-term-body" id="regadmin-output">等待 SSH 注册操作...</pre>
         </div>
       </section>
 
       <!-- TAB 4: Admin Server Config & Member Management -->
-      <section class="et-pane" id="pane-admin">
-        <div id="admin-guard" class="et-card et-empty">
-          请先在「共享内网」标签页使用 <strong>管理员 (admin)</strong> 账号登录并选中一台服务器。
+      <section class="et-pane wb-stack" id="pane-admin">
+        <div id="admin-guard" class="wb-card wb-center">
+          <div class="wb-strong">需要管理员账号 (admin) 权限</div>
+          <p class="wb-muted wb-xs">请先登录并选中以管理员角色接入的服务器，或前往「SSH 注册管理员」通过 SSH 注册管理员。</p>
         </div>
 
-        <div id="admin-workspace" class="hidden">
-          <div class="et-grid-2">
-            <div class="et-card">
-              <div class="et-card-head">
-                <h2>管理员服务器配置</h2>
-                <div class="et-actions">
-                  <button class="et-btn" id="btn-rotate-secret">轮换内网密钥</button>
-                  <button class="et-btn et-btn-ghost" id="btn-svc-restart">重启服务</button>
+        <div id="admin-workspace" class="wb-card wb-detail-panel wb-hidden">
+          <div class="wb-detail-banner">
+            <div class="wb-toolbar">
+              <div>
+                <div class="wb-row">
+                  <span class="wb-dot is-ok is-pulse"></span>
+                  <span class="wb-strong" id="admin-banner-title">管理员控制台</span>
+                  <span class="wb-badge wb-badge-subtle" id="admin-svc-state">-</span>
                 </div>
+                <div class="wb-xs wb-muted wb-mono" id="admin-banner-sub">-</div>
               </div>
-              <form id="admin-config-form" class="et-form">
-                <div class="et-row">
-                  <label>公网地址 (PublicHost)
-                    <input name="publicHost" required />
-                  </label>
-                  <label>共享内网名 (NetworkName)
-                    <input name="networkName" required />
-                  </label>
-                </div>
-                <div class="et-row">
-                  <label>内网 CIDR
-                    <input name="networkCidr" required />
-                  </label>
-                  <label>服务端虚拟 IP
-                    <input name="serverIpv4" required />
-                  </label>
-                </div>
-                <label>监听协议与端口（逗号分隔）
-                  <input name="listeners" placeholder="tcp://0.0.0.0:11010,udp://0.0.0.0:11010,ws://0.0.0.0:11011" />
-                </label>
-                <label>中转网络白名单（防白嫖，默认等于当前共享内网名）
-                  <input name="relayNetworkWhitelist" />
-                </label>
-                <label>服务端向外共享的局域网 CIDR（逗号分隔，可选）
-                  <input name="serverProxyCidrs" placeholder="例如 10.0.0.0/24" />
-                </label>
-                <div class="et-row">
-                  <label class="et-check"><input type="checkbox" name="allowMemberSubnetProxy" /><span>允许成员共享本地子网</span></label>
-                  <label class="et-check"><input type="checkbox" name="enableKcpProxy" /><span>启用 KCP 弱网加速</span></label>
-                </div>
-                <div class="et-row">
-                  <label class="et-check"><input type="checkbox" name="enableQuicProxy" /><span>启用 QUIC 代理</span></label>
-                  <label class="et-check"><input type="checkbox" name="serverNoTun" /><span>服务端无 TUN 纯中继模式</span></label>
-                </div>
-                <button type="submit" class="et-btn et-btn-primary">保存配置并重启 EasyTier</button>
-              </form>
-            </div>
-
-            <div class="et-card">
-              <h2>成员账号管理（共享整个内网）</h2>
-              <p class="et-hint">在此创建普通成员账号并分发账密，对方登录后即共享本服务器 EasyTier 内网。停用/删除成员会自动轮换密钥踢出内网。<strong>新建管理员仍必须走 SSH 通道。</strong></p>
-              <form id="create-member-form" class="et-form">
-                <div class="et-row">
-                  <label>成员用户名
-                    <input name="username" placeholder="例如 alice" required />
-                  </label>
-                  <label>初始密码（至少 6 位）
-                    <input name="password" type="password" required />
-                  </label>
-                </div>
-                <div class="et-row">
-                  <label>固定虚拟 IP（留空 DHCP）
-                    <input name="assignedIpv4" placeholder="10.144.0.10/24" />
-                  </label>
-                  <label>备注
-                    <input name="note" placeholder="研发部 / 居家办公" />
-                  </label>
-                </div>
-                <button type="submit" class="et-btn et-btn-primary">创建内网成员</button>
-              </form>
-
-              <div class="et-table-wrap et-mt">
-                <table class="et-table">
-                  <thead>
-                    <tr><th>用户名</th><th>角色</th><th>虚拟 IP</th><th>状态</th><th>操作</th></tr>
-                  </thead>
-                  <tbody id="admin-users-tbody"></tbody>
-                </table>
+              <div class="wb-actions">
+                <button type="button" class="wb-btn wb-btn-xs" id="btn-rotate-secret">轮换共享密钥</button>
+                <button type="button" class="wb-btn wb-btn-xs" id="btn-svc-restart">重启服务端</button>
               </div>
             </div>
           </div>
 
-          <div class="et-card et-mt">
-            <div class="et-card-head">
-              <h2>服务端原始配置与日志</h2>
-              <div class="et-actions">
-                <button class="et-btn et-btn-ghost" id="btn-load-admin-logs">刷新日志</button>
-                <button class="et-btn" id="btn-save-raw-toml">保存原始 TOML 并重启</button>
+          <div class="wb-subtabs">
+            <button type="button" class="wb-subtab is-active" data-admin-sub="config">服务器配置</button>
+            <button type="button" class="wb-subtab" data-admin-sub="members">成员账号管理</button>
+            <button type="button" class="wb-subtab" data-admin-sub="raw">原始 TOML 与日志</button>
+          </div>
+
+          <div class="et-admin-sub is-active" id="admin-sub-config">
+            <form id="admin-config-form" class="wb-stack">
+              <div class="wb-grid-2">
+                <div class="wb-field"><label class="wb-label">公网地址 (PublicHost)</label><input class="wb-input wb-mono" name="publicHost" required /></div>
+                <div class="wb-field"><label class="wb-label">共享内网名 (NetworkName)</label><input class="wb-input wb-mono" name="networkName" required /></div>
+                <div class="wb-field"><label class="wb-label">内网 CIDR</label><input class="wb-input wb-mono" name="networkCidr" required /></div>
+                <div class="wb-field"><label class="wb-label">服务端网关 IP</label><input class="wb-input wb-mono" name="serverIpv4" required /></div>
               </div>
+              <div class="wb-field"><label class="wb-label">监听协议与端口（逗号分隔）</label><input class="wb-input wb-mono" name="listeners" /></div>
+              <div class="wb-grid-2">
+                <div class="wb-field"><label class="wb-label">中转网络白名单（防白嫖）</label><input class="wb-input wb-mono" name="relayNetworkWhitelist" /></div>
+                <div class="wb-field"><label class="wb-label">服务端向外共享子网 CIDR</label><input class="wb-input wb-mono" name="serverProxyCidrs" placeholder="可选，例如 10.0.0.0/24" /></div>
+              </div>
+              <div class="wb-grid-2">
+                <label class="wb-subcard wb-row wb-between"><span class="wb-xs">允许成员共享本地子网</span><input type="checkbox" name="allowMemberSubnetProxy" /></label>
+                <label class="wb-subcard wb-row wb-between"><span class="wb-xs">启用 KCP 弱网加速</span><input type="checkbox" name="enableKcpProxy" /></label>
+                <label class="wb-subcard wb-row wb-between"><span class="wb-xs">启用 QUIC 代理</span><input type="checkbox" name="enableQuicProxy" /></label>
+                <label class="wb-subcard wb-row wb-between"><span class="wb-xs">服务端无 TUN 纯中继模式</span><input type="checkbox" name="serverNoTun" /></label>
+              </div>
+              <div class="wb-actions">
+                <button type="submit" class="wb-btn wb-btn-primary">保存配置并重启 EasyTier</button>
+              </div>
+            </form>
+          </div>
+
+          <div class="et-admin-sub" id="admin-sub-members">
+            <div class="wb-alert wb-alert-ok">在此创建的均为普通成员 (<code>user</code>)，停用或删除时将自动轮换共享内网密钥踢出内网；新建管理员仍须通过 SSH。</div>
+            <form id="create-member-form" class="wb-subcard wb-stack">
+              <div class="wb-grid-2">
+                <div class="wb-field"><label class="wb-label">成员用户名</label><input class="wb-input" name="username" placeholder="alice" required /></div>
+                <div class="wb-field"><label class="wb-label">初始密码（至少 6 位）</label><input class="wb-input" name="password" type="password" minlength="6" required /></div>
+                <div class="wb-field"><label class="wb-label">固定虚拟 IP（留空 DHCP）</label><input class="wb-input wb-mono" name="assignedIpv4" placeholder="10.144.0.10/24" /></div>
+                <div class="wb-field"><label class="wb-label">备注</label><input class="wb-input" name="note" placeholder="研发电脑 / 手机端" /></div>
+              </div>
+              <div class="wb-actions"><button type="submit" class="wb-btn wb-btn-primary">创建内网共享成员</button></div>
+            </form>
+            <div class="wb-table-wrap wb-scroll-table et-mt">
+              <table class="wb-table">
+                <thead><tr><th>用户名</th><th>角色</th><th>分配 IP</th><th>状态</th><th>操作</th></tr></thead>
+                <tbody id="admin-users-tbody"></tbody>
+              </table>
             </div>
-            <div class="et-grid-2">
-              <textarea id="raw-toml-editor" rows="12" class="et-code"></textarea>
-              <pre id="admin-server-logs" class="et-terminal">点击“刷新日志”查看远端 easytier-server 日志。</pre>
+          </div>
+
+          <div class="et-admin-sub" id="admin-sub-raw">
+            <div class="wb-grid-2">
+              <div class="wb-stack">
+                <div class="wb-row wb-between">
+                  <span class="wb-label">easytier-server.toml</span>
+                  <button type="button" class="wb-btn wb-btn-primary wb-btn-xs" id="btn-save-raw-toml">保存并重启</button>
+                </div>
+                <textarea id="raw-toml-editor" rows="14" class="wb-textarea wb-mono"></textarea>
+              </div>
+              <div class="wb-term">
+                <div class="wb-term-bar">
+                  <div class="wb-row">
+                    <span class="wb-term-dots"><i class="is-r"></i><i class="is-y"></i><i class="is-g"></i></span>
+                    <span class="wb-term-title">journalctl -u easytier-server</span>
+                  </div>
+                  <button type="button" class="wb-btn wb-btn-ghost wb-btn-xs" id="btn-load-admin-logs">刷新</button>
+                </div>
+                <pre class="wb-term-body is-tall" id="admin-server-logs">点击「刷新」加载远端日志。</pre>
+              </div>
             </div>
           </div>
         </div>
       </section>
     </main>
   </div>
-  <script src="./app.js"></script>
+
+  <!-- Independent Account Login Modal (Desktop Frosted Dialog / Mobile Bottom Sheet) -->
+  <div id="login-modal" class="wb-modal-mask wb-hidden">
+    <div class="wb-modal" role="dialog" aria-modal="true">
+      <div class="wb-modal-head">
+        <div>
+          <div class="wb-strong">独立账号登录远程 EasyTier 服务器</div>
+          <div class="wb-xs wb-muted">完全独立于 DSH 账号体系，首次登录自动校验并锁定 TLS 指纹 (TOFU)。</div>
+        </div>
+        <button type="button" class="wb-btn wb-btn-ghost wb-btn-xs" id="btn-close-login">关闭</button>
+      </div>
+      <div class="wb-modal-body">
+        <form id="login-form" class="wb-stack">
+          <div class="wb-field"><label class="wb-label">远程服务器地址（支持 host 或 host:18500）</label><input class="wb-input wb-mono" name="endpoint" placeholder="1.2.3.4:18500" required /></div>
+          <div class="wb-grid-2">
+            <div class="wb-field"><label class="wb-label">EasyTier 独立账号</label><input class="wb-input" name="username" placeholder="admin 或成员用户名" required /></div>
+            <div class="wb-field"><label class="wb-label">密码</label><input class="wb-input" name="password" type="password" required /></div>
+          </div>
+          <div class="wb-field"><label class="wb-label">备注名（可选）</label><input class="wb-input" name="name" placeholder="例如 总部中继 / 家里内网" /></div>
+          <div class="wb-modal-foot">
+            <button type="button" class="wb-btn" id="btn-cancel-login">取消</button>
+            <button type="submit" class="wb-btn wb-btn-primary">登录并接入</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="wb-toast wb-hidden">
+    <span class="wb-dot is-ok" id="toast-dot"></span>
+    <span id="toast-text"></span>
+  </div>
+
+  <script type="module" src="./app.js"></script>
 </body>
 </html>

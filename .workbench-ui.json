@@ -1,0 +1,19 @@
+{
+  "tokens": [
+    "internal/web/static/vendor/tokens.css"
+  ],
+  "css": [
+    "internal/web/static/vendor/workbench.css",
+    "internal/web/static/style.css"
+  ],
+  "inlineJs": [
+    "dsh/client.js"
+  ],
+  "markup": [
+    "internal/web/static/index.html",
+    "internal/web/static/app.js"
+  ],
+  "prefix": "et-",
+  "ignoreClasses": [],
+  "strictColors": true
+}

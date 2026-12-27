@@ -1,0 +1,432 @@
+/**
+ * Attach-first, zero-startup-overhead bridge between DeepSeek Harness (DSH)
+ * and the independent local `etdeck serve` background service.
+ *
+ * Key invariants:
+ * - Zero boot overhead: does NOT spawn child processes when DSH boots.
+ * - Lifecycle decoupled: DSH restart or shutdown NEVER kills the independent
+ *   `etdeck serve` daemon or running EasyTier shared-intranet tunnels.
+ * - Strict authentication isolation: DSH `Cookie` and `Authorization` headers
+ *   are ALWAYS stripped before forwarding to `etdeck`. EasyTier login never
+ *   reuses DSH credentials or sessions.
+ */
+import { execFile, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+export const API_PREFIX = '/api/etdeck';
+const DEFAULT_TARGET_URL = 'http://127.0.0.1:18510';
+const SYSTEMD_UNIT_NAME = 'etdeck.service';
+
+function mapGoOS(p = process.platform) {
+  if (p === 'win32') return 'windows';
+  if (p === 'darwin') return 'darwin';
+  return 'linux';
+}
+
+function mapGoArch(a = process.arch) {
+  if (a === 'x64') return 'amd64';
+  if (a === 'arm64') return 'arm64';
+  return a;
+}
+
+function isLoopbackHost(hostname) {
+  const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  return h === '127.0.0.1' || h === 'localhost' || h === '::1';
+}
+
+function formatHostPort(hostname, port) {
+  const clean = String(hostname || '127.0.0.1').replace(/^\[|\]$/g, '');
+  return clean.includes(':') ? `[${clean}]:${port}` : `${clean}:${port}`;
+}
+
+function quoteSystemdArg(val) {
+  const s = String(val ?? '');
+  if (/[\r\n\0]/.test(s)) throw new Error('路径包含非法控制字符');
+  return `"${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/%/g, '%%')}"`;
+}
+
+function runCmd(cmd, args, timeoutMs = 8000) {
+  return new Promise((resolve, reject) => {
+    execFile(cmd, args, { timeout: timeoutMs, encoding: 'utf8' }, (err, stdout, stderr) => {
+      if (err) {
+        reject(new Error(String(stderr || stdout || err.message || err).trim()));
+        return;
+      }
+      resolve({ stdout: String(stdout || ''), stderr: String(stderr || '') });
+    });
+  });
+}
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+export function resolveEtdeckHome() {
+  return process.env.ETDECK_HOME || path.join(os.homedir(), '.etdeck');
+}
+
+export function resolveTargetUrl(overrideUrl) {
+  const raw = String(overrideUrl || process.env.ETDECK_URL || DEFAULT_TARGET_URL).trim().replace(/\/+$/, '');
+  const u = new URL(raw);
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    throw new Error(`ETDECK_URL 协议不支持: ${u.protocol}`);
+  }
+  return {
+    origin: u.origin,
+    hostname: u.hostname,
+    port: Number(u.port || (u.protocol === 'https:' ? 443 : 80)),
+    protocol: u.protocol,
+  };
+}
+
+export function resolveEtdeckBinary(rootDir = PLUGIN_ROOT) {
+  if (process.env.ETDECK_BIN && fs.existsSync(process.env.ETDECK_BIN)) {
+    return process.env.ETDECK_BIN;
+  }
+  const ext = process.platform === 'win32' ? '.exe' : '';
+  const goos = mapGoOS();
+  const goarch = mapGoArch();
+  const candidates = [
+    path.join(rootDir, 'bin', `etdeck${ext}`),
+    path.join(rootDir, 'dist', `etdeck-${goos}-${goarch}${ext}`),
+    path.join(rootDir, `etdeck${ext}`),
+  ];
+  for (const cand of candidates) {
+    try {
+      if (fs.existsSync(cand) && fs.statSync(cand).isFile()) return cand;
+    } catch {}
+  }
+  return candidates[0];
+}
+
+export class EtdeckBridge {
+  constructor(ctx, options = {}) {
+    this.ctx = ctx;
+    this.pluginRoot = options.pluginRoot || PLUGIN_ROOT;
+    this.dataDir = options.dataDir || resolveEtdeckHome();
+    this.binaryOverride = options.binary || '';
+    this.targetOverride = options.targetUrl || '';
+    this.routeDisposers = [];
+    this.disposed = false;
+  }
+
+  _target() {
+    return resolveTargetUrl(this.targetOverride);
+  }
+
+  _binary() {
+    return this.binaryOverride || resolveEtdeckBinary(this.pluginRoot);
+  }
+
+  _transport(t) {
+    return t.protocol === 'https:' ? https : http;
+  }
+
+  _unitPath() {
+    return path.join(os.homedir(), '.config', 'systemd', 'user', SYSTEMD_UNIT_NAME);
+  }
+
+  _probeHealth() {
+    const t = this._target();
+    return new Promise((resolve) => {
+      const req = this._transport(t).request(
+        {
+          hostname: t.hostname,
+          port: t.port,
+          path: '/api/v1/health',
+          method: 'GET',
+          timeout: 1800,
+        },
+        (res) => {
+          const chunks = [];
+          res.on('data', (c) => chunks.push(c));
+          res.on('end', () => {
+            try {
+              const j = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+              if (res.statusCode === 200 && j && j.ok) {
+                resolve(j.data || j);
+                return;
+              }
+            } catch {}
+            resolve(null);
+          });
+        },
+      );
+      req.on('error', () => resolve(null));
+      req.on('timeout', () => {
+        req.destroy();
+        resolve(null);
+      });
+      req.end();
+    });
+  }
+
+  async _systemdStatus() {
+    if (process.platform !== 'linux') {
+      return { supported: false, installed: false, active: false, enabled: false, unitName: SYSTEMD_UNIT_NAME };
+    }
+    const unitFile = this._unitPath();
+    const installed = fs.existsSync(unitFile);
+    try {
+      const { stdout: act } = await runCmd('systemctl', ['--user', 'is-active', SYSTEMD_UNIT_NAME], 3000).catch(() => ({ stdout: 'inactive' }));
+      const { stdout: en } = await runCmd('systemctl', ['--user', 'is-enabled', SYSTEMD_UNIT_NAME], 3000).catch(() => ({ stdout: 'disabled' }));
+      return {
+        supported: true,
+        installed,
+        active: act.trim() === 'active',
+        enabled: en.trim() === 'enabled',
+        unitName: SYSTEMD_UNIT_NAME,
+      };
+    } catch {
+      return { supported: false, installed, active: false, enabled: false, unitName: SYSTEMD_UNIT_NAME };
+    }
+  }
+
+  async getMeta() {
+    const t = this._target();
+    const bin = this._binary();
+    const binaryExists = fs.existsSync(bin);
+    const [health, systemd] = await Promise.all([this._probeHealth(), this._systemdStatus()]);
+    const ready = Boolean(health);
+    return {
+      ready,
+      service: health?.service || 'wgq-easytier-etdeck',
+      version: health?.version || '0.1.0',
+      targetUrl: t.origin,
+      isLoopback: isLoopbackHost(t.hostname),
+      binary: bin,
+      binaryExists,
+      dataDir: this.dataDir,
+      authIsolation: 'independent-only',
+      systemd,
+      lastError: ready ? '' : `本机独立 etdeck 服务 (${t.origin}) 当前未运行`,
+    };
+  }
+
+  async _waitReady(timeoutMs = 8000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (await this._probeHealth()) return true;
+      await sleep(150);
+    }
+    return false;
+  }
+
+  async startBackgroundService() {
+    const t = this._target();
+    if (!isLoopbackHost(t.hostname)) {
+      throw new Error(`当前 ETDECK_URL (${t.origin}) 指向远端主机，无法在本机启动后台服务`);
+    }
+    if (await this._probeHealth()) return this.getMeta();
+
+    const sd = await this._systemdStatus();
+    if (sd.supported && sd.installed) {
+      await runCmd('systemctl', ['--user', 'start', SYSTEMD_UNIT_NAME], 10000);
+      await this._waitReady(8000);
+      return this.getMeta();
+    }
+
+    const bin = this._binary();
+    if (!fs.existsSync(bin)) {
+      throw new Error(`找不到 etdeck 二进制 (${bin})，请先在项目目录执行 ./scripts/build-all.sh`);
+    }
+    const logDir = path.join(this.dataDir, 'logs');
+    fs.mkdirSync(logDir, { recursive: true, mode: 0o700 });
+    const logFd = fs.openSync(path.join(logDir, 'etdeck-serve.log'), 'a');
+    try {
+      const child = spawn(bin, ['serve', '--addr', formatHostPort(t.hostname, t.port), '--home', this.dataDir], {
+        cwd: this.pluginRoot,
+        env: { ...process.env, ETDECK_HOME: this.dataDir },
+        detached: true,
+        stdio: ['ignore', logFd, logFd],
+        windowsHide: true,
+      });
+      child.unref();
+    } finally {
+      try { fs.closeSync(logFd); } catch {}
+    }
+    const ok = await this._waitReady(8000);
+    if (!ok) {
+      throw new Error(`已启动后台进程，但 ${t.origin} 暂未就绪，请检查 ${path.join(logDir, 'etdeck-serve.log')}`);
+    }
+    return this.getMeta();
+  }
+
+  async installSystemdService() {
+    if (process.platform !== 'linux') {
+      throw new Error('仅 Linux 支持 systemd --user 常驻服务；其他平台可直接点击「启动后台服务」');
+    }
+    const t = this._target();
+    if (!isLoopbackHost(t.hostname)) {
+      throw new Error(`当前 ETDECK_URL (${t.origin}) 指向远端主机，无法安装本机 systemd 服务`);
+    }
+    const bin = this._binary();
+    if (!fs.existsSync(bin)) {
+      throw new Error(`找不到 etdeck 二进制 (${bin})`);
+    }
+    const unitFile = this._unitPath();
+    fs.mkdirSync(path.dirname(unitFile), { recursive: true });
+    const unit = [
+      '[Unit]',
+      'Description=wgq-easytier (ETDeck) local control plane and shared mesh client',
+      'After=network-online.target',
+      '',
+      '[Service]',
+      'Type=simple',
+      `WorkingDirectory=${quoteSystemdArg(this.pluginRoot)}`,
+      `Environment=${quoteSystemdArg(`ETDECK_HOME=${this.dataDir}`)}`,
+      `ExecStart=${quoteSystemdArg(bin)} serve --addr ${quoteSystemdArg(formatHostPort(t.hostname, t.port))} --home ${quoteSystemdArg(this.dataDir)}`,
+      'Restart=on-failure',
+      'RestartSec=3s',
+      '',
+      '[Install]',
+      'WantedBy=default.target',
+      '',
+    ].join('\n');
+    fs.writeFileSync(unitFile, unit, { mode: 0o644 });
+    await runCmd('systemctl', ['--user', 'daemon-reload'], 8000);
+    await runCmd('systemctl', ['--user', 'enable', SYSTEMD_UNIT_NAME], 8000);
+    if (!(await this._probeHealth())) {
+      await runCmd('systemctl', ['--user', 'start', SYSTEMD_UNIT_NAME], 10000);
+      await this._waitReady(8000);
+    }
+    return this.getMeta();
+  }
+
+  async systemdAction(action) {
+    if (process.platform !== 'linux') {
+      throw new Error('仅 Linux 支持 systemd --user 管理');
+    }
+    if (action === 'uninstall') {
+      await runCmd('systemctl', ['--user', 'disable', '--now', SYSTEMD_UNIT_NAME], 10000).catch(() => {});
+      try { fs.unlinkSync(this._unitPath()); } catch {}
+      await runCmd('systemctl', ['--user', 'daemon-reload'], 8000).catch(() => {});
+      return this.getMeta();
+    }
+    if (action !== 'start' && action !== 'stop' && action !== 'restart') {
+      throw new Error(`不支持的服务动作: ${action}`);
+    }
+    await runCmd('systemctl', ['--user', action, SYSTEMD_UNIT_NAME], 10000);
+    if (action !== 'stop') await this._waitReady(8000);
+    return this.getMeta();
+  }
+
+  _sendJson(res, status, payload) {
+    if (res.headersSent) return;
+    res.writeHead(status, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+    });
+    res.end(JSON.stringify(payload));
+  }
+
+  _proxyToUpstream(req, res, upstreamPathWithQuery) {
+    const t = this._target();
+    // STRICT AUTH ISOLATION: Strip ALL DSH auth headers & cookies so DSH login is NEVER reused!
+    const headers = { ...req.headers };
+    delete headers.cookie;
+    delete headers.authorization;
+    delete headers['x-dsh-user'];
+    delete headers['x-dsh-token'];
+    headers.host = formatHostPort(t.hostname, t.port);
+
+    const upReq = this._transport(t).request(
+      {
+        hostname: t.hostname,
+        port: t.port,
+        path: upstreamPathWithQuery,
+        method: req.method,
+        headers,
+        timeout: 120000,
+      },
+      (upRes) => {
+        res.writeHead(upRes.statusCode || 502, upRes.headers);
+        upRes.pipe(res);
+      },
+    );
+    upReq.on('error', (err) => {
+      this._sendJson(res, 503, {
+        ok: false,
+        error: `本机独立 etdeck 服务 (${t.origin}) 未运行或连接中断: ${err.message}`,
+      });
+    });
+    upReq.on('timeout', () => {
+      upReq.destroy(new Error('请求超时'));
+    });
+    req.pipe(upReq);
+  }
+
+  async handleHttp(req, res) {
+    const rawUrl = req.url || '/';
+    const qIdx = rawUrl.indexOf('?');
+    const pathname = qIdx >= 0 ? rawUrl.slice(0, qIdx) : rawUrl;
+    const search = qIdx >= 0 ? rawUrl.slice(qIdx) : '';
+    const subPath = pathname.startsWith(API_PREFIX) ? pathname.slice(API_PREFIX.length) || '/' : pathname;
+
+    try {
+      if (subPath === '/meta' && req.method === 'GET') {
+        this._sendJson(res, 200, { ok: true, data: await this.getMeta() });
+        return;
+      }
+      if (subPath === '/service/start' && req.method === 'POST') {
+        this._sendJson(res, 200, { ok: true, data: await this.startBackgroundService() });
+        return;
+      }
+      if (subPath === '/service/install-systemd' && req.method === 'POST') {
+        this._sendJson(res, 200, { ok: true, data: await this.installSystemdService() });
+        return;
+      }
+      if (subPath === '/service/restart' && req.method === 'POST') {
+        this._sendJson(res, 200, { ok: true, data: await this.systemdAction('restart') });
+        return;
+      }
+      if (subPath === '/service/stop' && req.method === 'POST') {
+        this._sendJson(res, 200, { ok: true, data: await this.systemdAction('stop') });
+        return;
+      }
+      if (subPath === '/service/uninstall' && req.method === 'POST') {
+        this._sendJson(res, 200, { ok: true, data: await this.systemdAction('uninstall') });
+        return;
+      }
+      this._proxyToUpstream(req, res, subPath + search);
+    } catch (err) {
+      this._sendJson(res, 400, { ok: false, error: err?.message || String(err) });
+    }
+  }
+
+  start() {
+    const registerOn = (targetCtx) => {
+      const webServer = typeof targetCtx.get === 'function' ? targetCtx.get('webServer') : targetCtx.webServer;
+      if (!webServer || typeof webServer.register !== 'function') return;
+      const dispose = webServer.register({
+        kind: 'prefix',
+        path: API_PREFIX,
+        auth: 'required',
+        handler: (req, res) => this.handleHttp(req, res),
+      });
+      if (typeof dispose === 'function') {
+        this.routeDisposers.push(dispose);
+      }
+    };
+    if (typeof this.ctx?.inject === 'function') {
+      this.ctx.inject(['webServer'], (scoped) => registerOn(scoped));
+    } else if (this.ctx) {
+      registerOn(this.ctx);
+    }
+  }
+
+  dispose() {
+    this.disposed = true;
+    while (this.routeDisposers.length > 0) {
+      const fn = this.routeDisposers.pop();
+      try { fn(); } catch {}
+    }
+    // Intentionally NEVER stops the independent etdeck serve process or EasyTier tunnels!
+  }
+}

@@ -3,6 +3,13 @@
   "version": "0.1.0",
   "description": "EasyTier 远程 SSH 部署、SSH 独占管理员注册、独立账号控制面（不复用 DSH 登录）与全网共享客户端",
   "type": "module",
+  "scripts": {
+    "lint:ui": "node scripts/lint-ui.mjs",
+    "test": "node scripts/lint-ui.mjs --quiet && node --test dsh/tests/*.test.mjs"
+  },
+  "devDependencies": {
+    "@wgq/workbench-ui": "github:wuguoqiang0820/workbench-ui-kit"
+  },
   "engines": {
     "dsh": "^0.3.0-rc.1"
   },
