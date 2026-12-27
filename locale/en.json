@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "EasyTier Mesh (ETDeck)",
+    "description": "EasyTier-based SSH remote deployment, SSH-only admin registration, independent account auth (decoupled from DSH login), and shared intranet mesh.",
+    "detail": "dsh/docs/detail.zh.md"
+  }
+}

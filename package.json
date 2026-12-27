@@ -1,0 +1,35 @@
+{
+  "name": "dsh-etdeck",
+  "version": "0.1.0",
+  "description": "EasyTier 远程 SSH 部署、SSH 独占管理员注册、独立账号控制面（不复用 DSH 登录）与全网共享客户端",
+  "type": "module",
+  "engines": {
+    "dsh": "^0.3.0-rc.1"
+  },
+  "exports": {
+    ".": "./dsh/index.js",
+    "./client": "./dsh/client.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./dsh/icon.svg"
+  },
+  "files": [
+    "cordis.patch.yml",
+    "dsh",
+    "locale",
+    "bin/etdeck",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-plugin-manager"
+      ]
+    }
+  }
+}

@@ -1,0 +1,294 @@
+package easytier
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+)
+
+type RunnerStatus struct {
+	ServerID       string    `json:"serverId"`
+	Running        bool      `json:"running"`
+	PID            int       `json:"pid,omitempty"`
+	RPCPortal      string    `json:"rpcPortal,omitempty"`
+	ConfigRevision int64     `json:"configRevision,omitempty"`
+	NetworkName    string    `json:"networkName,omitempty"`
+	VirtualIP      string    `json:"virtualIp,omitempty"`
+	NoTun          bool      `json:"noTun"`
+	StartedAt      time.Time `json:"startedAt,omitempty"`
+	LastError      string    `json:"lastError,omitempty"`
+}
+
+type managedInstance struct {
+	mu         sync.Mutex
+	serverID   string
+	cmd        *exec.Cmd
+	cancel     context.CancelFunc
+	configPath string
+	rpcPortal  string
+	cliBin     string
+	status     RunnerStatus
+	logs       []string
+	doneCh     chan struct{}
+}
+
+// Manager supervises local easytier-core client processes (one per connected server).
+type Manager struct {
+	mu        sync.Mutex
+	runDir    string
+	instances map[string]*managedInstance
+}
+
+func NewManager(runDir string) *Manager {
+	return &Manager{
+		runDir:    runDir,
+		instances: make(map[string]*managedInstance),
+	}
+}
+
+// Start launches or restarts a managed easytier-core instance for serverID.
+func (m *Manager) Start(ctx context.Context, serverID string, bin BinaryPair, cfg ClientConfig, configRevision int64) (RunnerStatus, error) {
+	if strings.TrimSpace(bin.CorePath) == "" {
+		return RunnerStatus{}, fmt.Errorf("未找到 easytier-core 二进制")
+	}
+	_ = m.Stop(serverID)
+
+	if err := os.MkdirAll(m.runDir, 0o700); err != nil {
+		return RunnerStatus{}, err
+	}
+
+	rpcPort, err := pickFreeLoopbackPort()
+	if err != nil {
+		return RunnerStatus{}, err
+	}
+	rpcPortal := fmt.Sprintf("127.0.0.1:%d", rpcPort)
+	cfgPath := filepath.Join(m.runDir, fmt.Sprintf("client-%s.toml", sanitizeID(serverID)))
+	tomlText := RenderClientTOML(cfg)
+	if err := os.WriteFile(cfgPath, []byte(tomlText), 0o600); err != nil {
+		return RunnerStatus{}, err
+	}
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	args := []string{
+		"-c", cfgPath,
+		"--rpc-portal", rpcPortal,
+		"--rpc-portal-whitelist", "127.0.0.1/32",
+	}
+	cmd := exec.CommandContext(runCtx, bin.CorePath, args...)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		cancel()
+		_ = os.Remove(cfgPath)
+		return RunnerStatus{}, err
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		cancel()
+		_ = os.Remove(cfgPath)
+		return RunnerStatus{}, err
+	}
+	if err := cmd.Start(); err != nil {
+		cancel()
+		_ = os.Remove(cfgPath)
+		return RunnerStatus{}, fmt.Errorf("启动 easytier-core 失败: %w", err)
+	}
+
+	inst := &managedInstance{
+		serverID:   serverID,
+		cmd:        cmd,
+		cancel:     cancel,
+		configPath: cfgPath,
+		rpcPortal:  rpcPortal,
+		cliBin:     bin.CLIPath,
+		doneCh:     make(chan struct{}),
+		status: RunnerStatus{
+			ServerID:       serverID,
+			Running:        true,
+			PID:            cmd.Process.Pid,
+			RPCPortal:      rpcPortal,
+			ConfigRevision: configRevision,
+			NetworkName:    cfg.NetworkName,
+			VirtualIP:      cfg.IPv4,
+			NoTun:          cfg.NoTun,
+			StartedAt:      time.Now().UTC(),
+		},
+	}
+
+	go inst.captureLogs("stdout", stdout)
+	go inst.captureLogs("stderr", stderr)
+	go func() {
+		err := cmd.Wait()
+		inst.mu.Lock()
+		inst.status.Running = false
+		if err != nil && runCtx.Err() == nil {
+			inst.status.LastError = err.Error()
+		}
+		inst.mu.Unlock()
+		_ = os.Remove(cfgPath)
+		close(inst.doneCh)
+	}()
+
+	m.mu.Lock()
+	m.instances[serverID] = inst
+	m.mu.Unlock()
+
+	// Brief wait to catch immediate startup failures (e.g. missing TUN permissions)
+	select {
+	case <-inst.doneCh:
+		st := inst.snapshotStatus()
+		logs := inst.snapshotLogs(20)
+		detail := st.LastError
+		if len(logs) > 0 {
+			detail = strings.Join(logs, "\n")
+		}
+		return st, fmt.Errorf("easytier-core 启动后立即退出: %s", detail)
+	case <-time.After(400 * time.Millisecond):
+	case <-ctx.Done():
+	}
+
+	return inst.snapshotStatus(), nil
+}
+
+func (m *Manager) Stop(serverID string) error {
+	m.mu.Lock()
+	inst, ok := m.instances[serverID]
+	if ok {
+		delete(m.instances, serverID)
+	}
+	m.mu.Unlock()
+	if !ok {
+		return nil
+	}
+	inst.cancel()
+	select {
+	case <-inst.doneCh:
+	case <-time.After(3 * time.Second):
+		if inst.cmd.Process != nil {
+			_ = inst.cmd.Process.Kill()
+		}
+		<-inst.doneCh
+	}
+	_ = os.Remove(inst.configPath)
+	return nil
+}
+
+func (m *Manager) StopAll() {
+	m.mu.Lock()
+	ids := make([]string, 0, len(m.instances))
+	for id := range m.instances {
+		ids = append(ids, id)
+	}
+	m.mu.Unlock()
+	for _, id := range ids {
+		_ = m.Stop(id)
+	}
+}
+
+func (m *Manager) Status(serverID string) RunnerStatus {
+	m.mu.Lock()
+	inst, ok := m.instances[serverID]
+	m.mu.Unlock()
+	if !ok {
+		return RunnerStatus{ServerID: serverID, Running: false}
+	}
+	return inst.snapshotStatus()
+}
+
+func (m *Manager) AllStatuses() map[string]RunnerStatus {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[string]RunnerStatus, len(m.instances))
+	for id, inst := range m.instances {
+		out[id] = inst.snapshotStatus()
+	}
+	return out
+}
+
+func (m *Manager) Logs(serverID string, limit int) []string {
+	m.mu.Lock()
+	inst, ok := m.instances[serverID]
+	m.mu.Unlock()
+	if !ok {
+		return nil
+	}
+	return inst.snapshotLogs(limit)
+}
+
+func (m *Manager) Topology(ctx context.Context, serverID string) MeshTopology {
+	m.mu.Lock()
+	inst, ok := m.instances[serverID]
+	m.mu.Unlock()
+	if !ok {
+		return MeshTopology{CollectedAt: time.Now().UTC(), Peers: []PeerStatus{}, Routes: []RouteStatus{}, Error: "本地尚未加入该共享内网"}
+	}
+	st := inst.snapshotStatus()
+	if !st.Running {
+		return MeshTopology{CollectedAt: time.Now().UTC(), Peers: []PeerStatus{}, Routes: []RouteStatus{}, Error: "本地 easytier-core 未运行"}
+	}
+	return InspectMesh(ctx, inst.cliBin, st.RPCPortal)
+}
+
+func (i *managedInstance) captureLogs(stream string, r io.Reader) {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 64*1024), 512*1024)
+	for sc.Scan() {
+		line := fmt.Sprintf("[%s][%s] %s", time.Now().Format("15:04:05"), stream, sc.Text())
+		i.mu.Lock()
+		i.logs = append(i.logs, line)
+		if len(i.logs) > 400 {
+			i.logs = i.logs[len(i.logs)-400:]
+		}
+		i.mu.Unlock()
+	}
+}
+
+func (i *managedInstance) snapshotStatus() RunnerStatus {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.status
+}
+
+func (i *managedInstance) snapshotLogs(limit int) []string {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if limit <= 0 || limit >= len(i.logs) {
+		out := make([]string, len(i.logs))
+		copy(out, i.logs)
+		return out
+	}
+	out := make([]string, limit)
+	copy(out, i.logs[len(i.logs)-limit:])
+	return out
+}
+
+func pickFreeLoopbackPort() (int, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	defer ln.Close()
+	return ln.Addr().(*net.TCPAddr).Port, nil
+}
+
+func sanitizeID(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	if b.Len() == 0 {
+		return "default"
+	}
+	return b.String()
+}

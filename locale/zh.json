@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "EasyTier 内网共享 (ETDeck)",
+    "description": "基于 EasyTier 二次开发：SSH 远程部署、SSH 独占管理员注册、独立账号体系（不复用 DSH 登录）、管理员服务器配置与多方全网共享。",
+    "detail": "dsh/docs/detail.zh.md"
+  }
+}

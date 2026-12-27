@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>wgq-easytier — 独立账号 EasyTier 内网共享工作台</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <div class="et-shell">
+    <header class="et-header">
+      <div class="et-brand">
+        <div class="et-logo">ET</div>
+        <div>
+          <h1>wgq-easytier <span>v0.1</span></h1>
+          <p class="et-sub">EasyTier 远程 SSH 部署 · 独立账号登录（不复用 DSH）· SSH 独占注册管理员 · 全网共享</p>
+        </div>
+      </div>
+      <nav class="et-tabs" role="tablist">
+        <button class="et-tab active" data-tab="mesh">共享内网</button>
+        <button class="et-tab" data-tab="deploy">SSH 远程部署</button>
+        <button class="et-tab" data-tab="regadmin">SSH 注册管理员</button>
+        <button class="et-tab" data-tab="admin">服务器与成员管理</button>
+      </nav>
+    </header>
+
+    <div id="toast" class="et-toast hidden"></div>
+
+    <main class="et-main">
+      <!-- TAB 1: Shared Mesh & Independent Account Login -->
+      <section class="et-pane active" id="pane-mesh">
+        <div class="et-grid-2">
+          <div class="et-card">
+            <h2>独立账号登录远程服务器</h2>
+            <p class="et-hint">完全独立于 DSH 账号体系。输入远程 EasyTier Hub 地址与独立账号密码，登录即可接入共享整个 EasyTier 内网。</p>
+            <form id="login-form" class="et-form">
+              <label>远程服务器地址（支持 host 或 host:18500）
+                <input name="endpoint" placeholder="例如 1.2.3.4:18500" required />
+              </label>
+              <div class="et-row">
+                <label>独立账号用户名
+                  <input name="username" placeholder="admin 或成员用户名" required />
+                </label>
+                <label>密码
+                  <input name="password" type="password" placeholder="账号密码" required />
+                </label>
+              </div>
+              <label>备注名（可选）
+                <input name="name" placeholder="例如 公司主中继 / 家里内网" />
+              </label>
+              <button type="submit" class="et-btn et-btn-primary">登录并接入</button>
+            </form>
+          </div>
+
+          <div class="et-card">
+            <div class="et-card-head">
+              <h2>已接入的 EasyTier 服务器</h2>
+              <button class="et-btn et-btn-ghost" id="btn-refresh-servers">刷新</button>
+            </div>
+            <div id="server-list" class="et-list"></div>
+          </div>
+        </div>
+
+        <div class="et-card" id="active-mesh-card">
+          <div class="et-card-head">
+            <div>
+              <h2 id="active-server-title">请先登录并选择一台服务器</h2>
+              <p class="et-hint" id="active-server-meta">登录后点击「加入共享内网」即可与同服务器所有授权成员 P2P 打洞直通共享整个 EasyTier 内网。</p>
+            </div>
+            <div class="et-actions">
+              <button class="et-btn et-btn-primary" id="btn-join-mesh" disabled>加入共享内网</button>
+              <button class="et-btn et-btn-danger" id="btn-leave-mesh" disabled>断开内网</button>
+              <button class="et-btn et-btn-ghost" id="btn-refresh-topo" disabled>刷新拓扑</button>
+            </div>
+          </div>
+
+          <div class="et-grid-2 et-mt">
+            <div>
+              <h3>本机接入选项</h3>
+              <form id="prefs-form" class="et-form">
+                <label class="et-check">
+                  <input type="checkbox" name="localNoTun" />
+                  <span>使用无 TUN 模式（免管理员权限，需配合下方端口转发使用；取消勾选则共享完整虚拟内网）</span>
+                </label>
+                <label>本机向外共享的局域网子网 CIDR（逗号分隔，如 192.168.1.0/24）
+                  <input name="localProxyCidrs" placeholder="留空表示仅共享本机虚拟 IP" />
+                </label>
+                <label>本地端口转发（仅无 TUN 或定向映射，每行一条：tcp,127.0.0.1:13389,10.144.0.10:3389）
+                  <textarea name="localPortForwards" rows="2" placeholder="tcp,127.0.0.1:13389,10.144.0.10:3389"></textarea>
+                </label>
+                <button type="submit" class="et-btn">保存本机偏好</button>
+              </form>
+            </div>
+            <div>
+              <h3>本机 EasyTier 实时日志</h3>
+              <pre id="local-logs" class="et-terminal">尚未启动本地 EasyTier 实例。</pre>
+            </div>
+          </div>
+
+          <h3 class="et-mt">共享内网在线成员与直连拓扑</h3>
+          <div class="et-table-wrap">
+            <table class="et-table">
+              <thead>
+                <tr>
+                  <th>成员设备</th>
+                  <th>虚拟 IP</th>
+                  <th>连接模式</th>
+                  <th>延迟 (ms)</th>
+                  <th>NAT 类型</th>
+                  <th>传输协议</th>
+                  <th>收 / 发流量</th>
+                </tr>
+              </thead>
+              <tbody id="topo-tbody">
+                <tr><td colspan="7" class="et-empty">暂无拓扑数据</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: SSH Remote Deploy -->
+      <section class="et-pane" id="pane-deploy">
+        <div class="et-card">
+          <h2>通过 SSH 部署远程 EasyTier 服务端 + 独立控制面</h2>
+          <p class="et-hint">部署前自动执行只读探查；自动安装 <code>easytier-server.service</code>（TCP/UDP/WS 中继与引导）和 <code>easytier-hub.service</code>（HTTPS 独立账号控制面），并可顺带通过当前 SSH 通道注册初始管理员。</p>
+          <form id="deploy-form" class="et-form">
+            <div class="et-row-3">
+              <label>服务器地址 (Host/IP)
+                <input name="host" placeholder="例如 1.2.3.4" required />
+              </label>
+              <label>SSH 端口
+                <input name="sshPort" type="number" value="22" />
+              </label>
+              <label>SSH 用户名
+                <input name="sshUser" value="root" />
+              </label>
+            </div>
+            <div class="et-row">
+              <label>SSH 密码（密码登录时填写）
+                <input name="sshPassword" type="password" placeholder="使用私钥时可留空" />
+              </label>
+              <label>sudo 密码（非 root 且 sudo 需密码时填写）
+                <input name="sudoPassword" type="password" placeholder="默认复用 SSH 密码" />
+              </label>
+            </div>
+            <label>SSH 私钥内容（可选，支持 .pem / OpenSSH / PKCS#8）
+              <textarea name="sshKey" rows="3" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea>
+            </label>
+            <div class="et-row-3">
+              <label>私钥口令（加密私钥）
+                <input name="sshKeyPass" type="password" />
+              </label>
+              <label>Hub HTTPS 端口
+                <input name="hubPort" type="number" value="18500" />
+              </label>
+              <label>EasyTier TCP/UDP 端口
+                <input name="relayPort" type="number" value="11010" />
+              </label>
+            </div>
+            <div class="et-row-3">
+              <label>EasyTier WS 端口
+                <input name="wsPort" type="number" value="11011" />
+              </label>
+              <label>共享内网 CIDR
+                <input name="networkCidr" value="10.144.0.0/24" />
+              </label>
+              <label>服务端网关虚拟 IP
+                <input name="serverIpv4" value="10.144.0.1/24" />
+              </label>
+            </div>
+            <div class="et-row-3">
+              <label>共享内网名（留空自动随机）
+                <input name="networkName" placeholder="例如 wgq_mesh_team" />
+              </label>
+              <label>初始管理员账号（经 SSH 注册）
+                <input name="adminUser" placeholder="例如 admin" />
+              </label>
+              <label>初始管理员密码（至少 6 位）
+                <input name="adminPass" type="password" placeholder="部署时同步注册" />
+              </label>
+            </div>
+            <label class="et-check">
+              <input type="checkbox" name="force" />
+              <span>强制覆盖已有部署（仅在确认重复部署时勾选）</span>
+            </label>
+            <div class="et-actions">
+              <button type="button" class="et-btn" id="btn-ssh-scan">只读探查环境</button>
+              <button type="submit" class="et-btn et-btn-primary">开始 SSH 部署</button>
+              <button type="button" class="et-btn et-btn-danger" id="btn-ssh-uninstall">SSH 卸载回收</button>
+            </div>
+          </form>
+          <pre id="deploy-output" class="et-terminal et-mt">等待操作...</pre>
+        </div>
+      </section>
+
+      <!-- TAB 3: SSH-Only Admin Registration -->
+      <section class="et-pane" id="pane-regadmin">
+        <div class="et-card">
+          <h2>通过 SSH 连接注册管理员账号</h2>
+          <div class="et-banner">
+            <strong>安全边界：</strong>远程 Hub HTTPS 接口刻意屏蔽了管理员注册与提权接口。只有拥有目标服务器 SSH 权限的操作者，才能在此通过 SSH 通道注册 <code>admin</code> 管理员账号。
+          </div>
+          <form id="regadmin-form" class="et-form">
+            <div class="et-row-3">
+              <label>远程服务器地址
+                <input name="host" placeholder="1.2.3.4" required />
+              </label>
+              <label>SSH 端口
+                <input name="sshPort" type="number" value="22" />
+              </label>
+              <label>SSH 用户名
+                <input name="sshUser" value="root" />
+              </label>
+            </div>
+            <div class="et-row">
+              <label>SSH 密码
+                <input name="sshPassword" type="password" />
+              </label>
+              <label>SSH 私钥（可选）
+                <textarea name="sshKey" rows="2" placeholder="-----BEGIN ... PRIVATE KEY-----"></textarea>
+              </label>
+            </div>
+            <div class="et-row-3">
+              <label>新管理员用户名
+                <input name="username" placeholder="例如 opsadmin" required />
+              </label>
+              <label>新管理员密码（至少 6 位）
+                <input name="password" type="password" required />
+              </label>
+              <label>角色
+                <select name="role">
+                  <option value="admin" selected>管理员 (admin · 可配置服务器)</option>
+                  <option value="user">普通成员 (user · 共享内网)</option>
+                </select>
+              </label>
+            </div>
+            <button type="submit" class="et-btn et-btn-primary">通过 SSH 注册并自动登录</button>
+          </form>
+          <pre id="regadmin-output" class="et-terminal et-mt">等待注册操作...</pre>
+        </div>
+      </section>
+
+      <!-- TAB 4: Admin Server Config & Member Management -->
+      <section class="et-pane" id="pane-admin">
+        <div id="admin-guard" class="et-card et-empty">
+          请先在「共享内网」标签页使用 <strong>管理员 (admin)</strong> 账号登录并选中一台服务器。
+        </div>
+
+        <div id="admin-workspace" class="hidden">
+          <div class="et-grid-2">
+            <div class="et-card">
+              <div class="et-card-head">
+                <h2>管理员服务器配置</h2>
+                <div class="et-actions">
+                  <button class="et-btn" id="btn-rotate-secret">轮换内网密钥</button>
+                  <button class="et-btn et-btn-ghost" id="btn-svc-restart">重启服务</button>
+                </div>
+              </div>
+              <form id="admin-config-form" class="et-form">
+                <div class="et-row">
+                  <label>公网地址 (PublicHost)
+                    <input name="publicHost" required />
+                  </label>
+                  <label>共享内网名 (NetworkName)
+                    <input name="networkName" required />
+                  </label>
+                </div>
+                <div class="et-row">
+                  <label>内网 CIDR
+                    <input name="networkCidr" required />
+                  </label>
+                  <label>服务端虚拟 IP
+                    <input name="serverIpv4" required />
+                  </label>
+                </div>
+                <label>监听协议与端口（逗号分隔）
+                  <input name="listeners" placeholder="tcp://0.0.0.0:11010,udp://0.0.0.0:11010,ws://0.0.0.0:11011" />
+                </label>
+                <label>中转网络白名单（防白嫖，默认等于当前共享内网名）
+                  <input name="relayNetworkWhitelist" />
+                </label>
+                <label>服务端向外共享的局域网 CIDR（逗号分隔，可选）
+                  <input name="serverProxyCidrs" placeholder="例如 10.0.0.0/24" />
+                </label>
+                <div class="et-row">
+                  <label class="et-check"><input type="checkbox" name="allowMemberSubnetProxy" /><span>允许成员共享本地子网</span></label>
+                  <label class="et-check"><input type="checkbox" name="enableKcpProxy" /><span>启用 KCP 弱网加速</span></label>
+                </div>
+                <div class="et-row">
+                  <label class="et-check"><input type="checkbox" name="enableQuicProxy" /><span>启用 QUIC 代理</span></label>
+                  <label class="et-check"><input type="checkbox" name="serverNoTun" /><span>服务端无 TUN 纯中继模式</span></label>
+                </div>
+                <button type="submit" class="et-btn et-btn-primary">保存配置并重启 EasyTier</button>
+              </form>
+            </div>
+
+            <div class="et-card">
+              <h2>成员账号管理（共享整个内网）</h2>
+              <p class="et-hint">在此创建普通成员账号并分发账密，对方登录后即共享本服务器 EasyTier 内网。停用/删除成员会自动轮换密钥踢出内网。<strong>新建管理员仍必须走 SSH 通道。</strong></p>
+              <form id="create-member-form" class="et-form">
+                <div class="et-row">
+                  <label>成员用户名
+                    <input name="username" placeholder="例如 alice" required />
+                  </label>
+                  <label>初始密码（至少 6 位）
+                    <input name="password" type="password" required />
+                  </label>
+                </div>
+                <div class="et-row">
+                  <label>固定虚拟 IP（留空 DHCP）
+                    <input name="assignedIpv4" placeholder="10.144.0.10/24" />
+                  </label>
+                  <label>备注
+                    <input name="note" placeholder="研发部 / 居家办公" />
+                  </label>
+                </div>
+                <button type="submit" class="et-btn et-btn-primary">创建内网成员</button>
+              </form>
+
+              <div class="et-table-wrap et-mt">
+                <table class="et-table">
+                  <thead>
+                    <tr><th>用户名</th><th>角色</th><th>虚拟 IP</th><th>状态</th><th>操作</th></tr>
+                  </thead>
+                  <tbody id="admin-users-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <div class="et-card et-mt">
+            <div class="et-card-head">
+              <h2>服务端原始配置与日志</h2>
+              <div class="et-actions">
+                <button class="et-btn et-btn-ghost" id="btn-load-admin-logs">刷新日志</button>
+                <button class="et-btn" id="btn-save-raw-toml">保存原始 TOML 并重启</button>
+              </div>
+            </div>
+            <div class="et-grid-2">
+              <textarea id="raw-toml-editor" rows="12" class="et-code"></textarea>
+              <pre id="admin-server-logs" class="et-terminal">点击“刷新日志”查看远端 easytier-server 日志。</pre>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+  <script src="./app.js"></script>
+</body>
+</html>

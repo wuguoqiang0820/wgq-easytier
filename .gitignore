@@ -1,0 +1,15 @@
+# Build artifacts
+/bin/
+/dist/
+/easytier/target/
+*.exe
+*.out
+*.pid
+
+# Local runtime state & scratch
+/.scratch/
+/.etdeck/
+/node_modules/
+/dsh/node_modules/
+*.log
+.DS_Store

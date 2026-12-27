@@ -1,0 +1,16 @@
+{
+    "bundle": {
+        "externalBin": [],
+        "resources": [
+            "./wintun.dll"
+        ],
+        "windows": {
+            "nsis": {
+                "installerHooks": "./windows/installer-hooks.nsh"
+            },
+            "webviewInstallMode": {
+                "type": "embedBootstrapper"
+            }
+        }
+    }
+}
