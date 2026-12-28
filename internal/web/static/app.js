@@ -263,6 +263,7 @@ function renderForwardsTable(item) {
         });
         toast('已删除转发规则');
         await refreshServers();
+        await refreshTopology();
       } catch (err) { toast(err.message, true); }
     });
   });
@@ -327,15 +328,22 @@ function renderFlowDiagram(item, topo) {
   const remoteServerVip = remoteLocalPeer?.ipv4 || topo.remote?.serverIpv4 || '-';
   const remotePorts = extractRemotePorts(topo, bypassMappings);
 
+  const bareIpOf = (v) => String(v || '').split('/')[0].trim();
+  const remoteServerBareIp = bareIpOf(remoteServerVip);
+  const localBareIp = bareIpOf(localNode?.ipv4);
   const activePeers = localPeers.length ? localPeers : remotePeers;
-  const relayPeer = localPeers.find((p) =>
-    p.hostname === remoteServerName || (remoteServerVip && p.ipv4 && remoteServerVip.startsWith(p.ipv4)),
-  );
+  const relayPeer = localPeers.find((p) => {
+    const pIp = bareIpOf(p.ipv4);
+    return (remoteServerName && p.hostname === remoteServerName)
+      || (remoteServerBareIp && pIp && pIp === remoteServerBareIp);
+  });
   const otherPeers = activePeers.filter((p) => {
+    const pIp = bareIpOf(p.ipv4);
     const isSelf = String(p.cost || '').toLowerCase() === 'local'
+      || (localBareIp && pIp && pIp === localBareIp)
       || (localNode && p.hostname === localNode.hostname);
-    const isServer = p.hostname === remoteServerName
-      || (remoteServerVip && p.ipv4 && remoteServerVip.startsWith(p.ipv4));
+    const isServer = (remoteServerName && p.hostname === remoteServerName)
+      || (remoteServerBareIp && pIp && pIp === remoteServerBareIp);
     return !isSelf && !isServer;
   });
   const shownPeers = otherPeers.slice(0, 3);
@@ -545,6 +553,9 @@ async function refreshTopology() {
       tbody.innerHTML = '<tr><td colspan="7" class="wb-center wb-muted">暂未发现在线节点（加入共享内网后自动刷新）</td></tr>';
       return;
     }
+    const forwardedIps = new Set(
+      (item.server.localPortForwards || []).map((f) => splitHostPort(f.dstAddr).host).filter(Boolean),
+    );
     tbody.innerHTML = rows.map((row) => {
       const p = row.peer;
       const l = row.lease;
@@ -558,7 +569,7 @@ async function refreshTopology() {
       const editBtn = l
         ? `<button type="button" class="wb-btn wb-btn-xs" data-edit-lease="${esc(l.deviceId)}" data-cur-ip="${esc(l.ipv4)}" data-cidr="${esc(networkCidr)}">修改 IP</button>`
         : '';
-      const fwdBtn = (!row.isLocal && row.ipv4 && row.ipv4 !== '-')
+      const fwdBtn = (!row.isLocal && row.ipv4 && row.ipv4 !== '-' && !forwardedIps.has(row.ipv4))
         ? `<button type="button" class="wb-btn wb-btn-xs" data-add-fwd-ip="${esc(row.ipv4)}" data-add-fwd-host="${esc(row.hostname)}">转发</button>`
         : '';
       const relBtn = (l && !row.online)
@@ -637,6 +648,7 @@ async function refreshTopology() {
           });
           toast(`已添加持久转发 ${bindAddr} → ${dstIp}:${dstPort}`);
           await refreshServers();
+          await refreshTopology();
         } catch (err) { toast(err.message, true); }
       });
     });

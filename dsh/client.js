@@ -462,15 +462,22 @@ window.__ModuleLoader__.load({
       const remoteServerVip = remoteLocalPeer?.ipv4 || topo?.remote?.serverIpv4 || '-';
       const remotePorts = extractRemotePorts(topo, bypassMappings);
 
+      const bareIpOf = (v) => String(v || '').split('/')[0].trim();
+      const remoteServerBareIp = bareIpOf(remoteServerVip);
+      const localBareIp = bareIpOf(localNode?.ipv4);
       const activePeers = localPeers.length ? localPeers : remotePeers;
-      const relayPeer = localPeers.find((p) =>
-        p.hostname === remoteServerName || (remoteServerVip && p.ipv4 && remoteServerVip.startsWith(p.ipv4)),
-      );
+      const relayPeer = localPeers.find((p) => {
+        const pIp = bareIpOf(p.ipv4);
+        return (remoteServerName && p.hostname === remoteServerName)
+          || (remoteServerBareIp && pIp && pIp === remoteServerBareIp);
+      });
       const otherPeers = activePeers.filter((p) => {
+        const pIp = bareIpOf(p.ipv4);
         const isSelf = String(p.cost || '').toLowerCase() === 'local'
+          || (localBareIp && pIp && pIp === localBareIp)
           || (localNode && p.hostname === localNode.hostname);
-        const isServer = p.hostname === remoteServerName
-          || (remoteServerVip && p.ipv4 && remoteServerVip.startsWith(p.ipv4));
+        const isServer = (remoteServerName && p.hostname === remoteServerName)
+          || (remoteServerBareIp && pIp && pIp === remoteServerBareIp);
         return !isSelf && !isServer;
       });
       const shownPeers = otherPeers.slice(0, 3);
@@ -1067,6 +1074,9 @@ window.__ModuleLoader__.load({
       const directCount = peers.filter((p) => p.isDirectP2p).length;
       const s = active.server;
       const r = active.runner || {};
+      const forwardedIps = new Set(
+        (s.localPortForwards || []).map((f) => splitHostPort(f.dstAddr).host).filter(Boolean),
+      );
 
       return h('div', { className: 'et-stack' },
         h('div', { className: 'et-card-grid' },
@@ -1209,7 +1219,7 @@ window.__ModuleLoader__.load({
                           h('td', null,
                             h('div', { className: 'et-actions' },
                               l ? h('button', { type: 'button', className: 'et-btn et-btn-xs', onClick: () => openEditIpModal(l, row.isLocal, networkCidr) }, '修改 IP') : null,
-                              (!row.isLocal && row.ipv4 && row.ipv4 !== '-')
+                              (!row.isLocal && row.ipv4 && row.ipv4 !== '-' && !forwardedIps.has(row.ipv4))
                                 ? h('button', { type: 'button', className: 'et-btn et-btn-xs', onClick: () => openForwardModal(row.hostname, row.ipv4) }, '转发')
                                 : null,
                               (l && !row.online)
