@@ -54,11 +54,14 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("DELETE /api/v1/servers/{id}", s.handleServerDelete)
 	s.mux.HandleFunc("POST /api/v1/servers/{id}/password", s.handleServerChangePass)
 
-	// Shared EasyTier intranet join / leave / local preferences / live topology / logs
+	// Shared EasyTier intranet join / leave / local preferences / live topology / leases / logs
 	s.mux.HandleFunc("POST /api/v1/servers/{id}/mesh/join", s.handleMeshJoin)
 	s.mux.HandleFunc("POST /api/v1/servers/{id}/mesh/leave", s.handleMeshLeave)
 	s.mux.HandleFunc("PUT /api/v1/servers/{id}/mesh/prefs", s.handleMeshPrefs)
 	s.mux.HandleFunc("GET /api/v1/servers/{id}/mesh/topology", s.handleMeshTopology)
+	s.mux.HandleFunc("GET /api/v1/servers/{id}/mesh/leases", s.handleMeshListLeases)
+	s.mux.HandleFunc("PUT /api/v1/servers/{id}/mesh/leases/{deviceId}", s.handleMeshUpdateLease)
+	s.mux.HandleFunc("DELETE /api/v1/servers/{id}/mesh/leases/{deviceId}", s.handleMeshDeleteLease)
 	s.mux.HandleFunc("GET /api/v1/servers/{id}/mesh/logs", s.handleMeshLogs)
 
 	// Admin-only server config & member management (forwarded to remote Hub using admin token)
@@ -345,6 +348,7 @@ func (s *Server) handleMeshTopology(w http.ResponseWriter, r *http.Request) {
 		"remote": remoteTopo,
 		"host": map[string]any{
 			"hostname":          hostName,
+			"deviceId":          s.app.Store.DeviceID(),
 			"etdeckAddr":        etdeckAddr,
 			"physicalIp":        physIP,
 			"physicalInterface": physIface,
@@ -352,6 +356,53 @@ func (s *Server) handleMeshTopology(w http.ResponseWriter, r *http.Request) {
 		},
 		"error": remoteErr,
 	})
+}
+
+func (s *Server) handleMeshListLeases(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	res, err := s.app.ListLeases(r.Context(), id)
+	if err != nil {
+		writeHubErr(w, err)
+		return
+	}
+	writeOK(w, map[string]any{
+		"leases":        res.Leases,
+		"networkCidr":   res.NetworkCIDR,
+		"serverIpv4":    res.ServerIPv4,
+		"localDeviceId": s.app.Store.DeviceID(),
+	})
+}
+
+func (s *Server) handleMeshUpdateLease(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	deviceID := r.PathValue("deviceId")
+	var req struct {
+		IPv4 string `json:"ipv4,omitempty"`
+		Host *int   `json:"host,omitempty"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, 400, "请求格式错误")
+		return
+	}
+	lease, reloaded, err := s.app.UpdateLease(r.Context(), id, deviceID, req.IPv4, req.Host)
+	if err != nil {
+		writeHubErr(w, err)
+		return
+	}
+	writeOK(w, map[string]any{
+		"lease":    lease,
+		"reloaded": reloaded,
+	})
+}
+
+func (s *Server) handleMeshDeleteLease(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	deviceID := r.PathValue("deviceId")
+	if err := s.app.DeleteLease(r.Context(), id, deviceID); err != nil {
+		writeHubErr(w, err)
+		return
+	}
+	writeOK(w, map[string]any{"deleted": true, "deviceId": deviceID})
 }
 
 func (s *Server) handleMeshLogs(w http.ResponseWriter, r *http.Request) {

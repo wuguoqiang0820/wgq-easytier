@@ -124,18 +124,66 @@ func TestWebAPIEndToEndIndependentAuth(t *testing.T) {
 		t.Fatalf("admin config update failed: code=%d res=%v", code, res)
 	}
 
-	// 4.5 Local mesh prefs (No-TUN + SOCKS5 + Bypass Host TUN)
+	// 4.5 Local mesh prefs (No-TUN + SOCKS5 + Bypass Host TUN + AutoRestoreForwards default true)
+	if srvObj["localAutoRestoreForwards"] != true {
+		t.Fatalf("expected localAutoRestoreForwards to default to true on login, got: %v", srvObj["localAutoRestoreForwards"])
+	}
 	code, res = doJSON(http.MethodPut, "/api/v1/servers/"+sid+"/mesh/prefs", map[string]any{
-		"localNoTun":         true,
-		"localBypassHostTun": true,
-		"localSocks5Proxy":   "10880",
+		"localNoTun":               true,
+		"localBypassHostTun":       true,
+		"localAutoRestoreForwards": false,
+		"localSocks5Proxy":         "10880",
 	})
 	if code != 200 || res["ok"] != true {
 		t.Fatalf("mesh prefs update failed: code=%d res=%v", code, res)
 	}
 	updatedSrv := res["data"].(map[string]any)["server"].(map[string]any)
-	if updatedSrv["localNoTun"] != true || updatedSrv["localBypassHostTun"] != true || updatedSrv["localSocks5Proxy"] != "socks5://127.0.0.1:10880" {
+	if updatedSrv["localNoTun"] != true || updatedSrv["localBypassHostTun"] != true || updatedSrv["localAutoRestoreForwards"] != false || updatedSrv["localSocks5Proxy"] != "socks5://127.0.0.1:10880" {
 		t.Fatalf("unexpected saved prefs: %v", updatedSrv)
+	}
+
+	// 4.6 Device ID persistence & fixed IP lease API via local Web Server
+	devID := localApp.Store.DeviceID()
+	if len(devID) < 32 {
+		t.Fatalf("expected persistent UUID deviceId, got %q", devID)
+	}
+	reopenedApp, err := app.New(filepath.Join(dir, "client-home"))
+	if err != nil {
+		t.Fatalf("reopen app.New: %v", err)
+	}
+	if reopenedApp.Store.DeviceID() != devID {
+		t.Fatalf("expected deviceId to persist across restarts: %q vs %q", reopenedApp.Store.DeviceID(), devID)
+	}
+	reopenedApp.Close()
+
+	// Seed a lease on Hub via profile request with local deviceId, then list/update/delete via Web API
+	_, hc, err := localApp.HubClient(sid)
+	if err != nil {
+		t.Fatalf("HubClient: %v", err)
+	}
+	prof, err := hc.MeshProfileForDevice(context.Background(), devID, "opsadmin-workstation")
+	if err != nil || prof.AssignedIPv4 == "" {
+		t.Fatalf("MeshProfileForDevice: prof=%+v err=%v", prof, err)
+	}
+	code, res = doJSON(http.MethodGet, "/api/v1/servers/"+sid+"/mesh/leases", nil)
+	if code != 200 || res["ok"] != true {
+		t.Fatalf("GET mesh/leases failed: code=%d res=%v", code, res)
+	}
+	leasesData := res["data"].(map[string]any)
+	if leasesData["localDeviceId"] != devID {
+		t.Fatalf("expected localDeviceId=%s, got %v", devID, leasesData["localDeviceId"])
+	}
+	code, res = doJSON(http.MethodPut, "/api/v1/servers/"+sid+"/mesh/leases/"+devID, map[string]any{"host": 42})
+	if code != 200 || res["ok"] != true {
+		t.Fatalf("PUT mesh/leases failed: code=%d res=%v", code, res)
+	}
+	leaseObj := res["data"].(map[string]any)["lease"].(map[string]any)
+	if leaseObj["ipv4"] != "10.144.0.42/24" || leaseObj["pinned"] != true {
+		t.Fatalf("unexpected updated lease: %v", leaseObj)
+	}
+	code, res = doJSON(http.MethodDelete, "/api/v1/servers/"+sid+"/mesh/leases/"+devID, nil)
+	if code != 200 || res["ok"] != true {
+		t.Fatalf("DELETE mesh/leases failed: code=%d res=%v", code, res)
 	}
 
 	// 5. Static Web UI index serves cleanly

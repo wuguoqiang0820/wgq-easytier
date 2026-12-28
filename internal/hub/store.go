@@ -97,9 +97,10 @@ type Session struct {
 }
 
 type hubState struct {
-	Version  int        `json:"version"`
-	Users    []*User    `json:"users"`
-	Sessions []*Session `json:"sessions"`
+	Version  int            `json:"version"`
+	Users    []*User        `json:"users"`
+	Sessions []*Session     `json:"sessions"`
+	Leases   []*DeviceLease `json:"leases,omitempty"`
 }
 
 type HubStore struct {
@@ -505,6 +506,7 @@ func (s *HubStore) DeleteUser(actorID, targetID string) error {
 		}
 		st.Users = append(st.Users[:idx], st.Users[idx+1:]...)
 		revokeUserSessions(st, targetID)
+		deleteUserLeases(st, targetID)
 		return nil
 	})
 }

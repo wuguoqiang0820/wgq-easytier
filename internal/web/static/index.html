@@ -164,18 +164,51 @@
                 <thead>
                   <tr>
                     <th>成员设备</th>
-                    <th>虚拟 IP</th>
-                    <th>链路模式</th>
+                    <th>固定 / 虚拟 IP</th>
+                    <th>状态 / 链路</th>
                     <th>延迟 (ms)</th>
-                    <th>NAT 类型</th>
-                    <th>协议</th>
+                    <th>NAT / 协议</th>
                     <th>收 / 发流量</th>
+                    <th>操作</th>
                   </tr>
                 </thead>
                 <tbody id="topo-tbody">
                   <tr><td colspan="7" class="wb-center wb-muted">暂无拓扑数据</td></tr>
                 </tbody>
               </table>
+            </div>
+            <div class="wb-subcard wb-stack">
+              <div class="wb-row wb-between">
+                <div>
+                  <div class="wb-row">
+                    <span class="wb-strong">本机持久化端口转发（RustDesk / RDP / SSH 直连入口）</span>
+                    <span class="wb-badge wb-badge-ok" id="fwd-summary-badge">已开启 · 0 条</span>
+                  </div>
+                  <div class="wb-xs wb-muted">默认开启，重启 etdeck 自动恢复；清晰展示本地监听地址、本地监听端口、目标虚拟 IP 与目标服务端口。</div>
+                </div>
+                <label class="et-switch-wrap">
+                  <input type="checkbox" id="fwd-auto-toggle" class="wb-hidden" checked />
+                  <span class="wb-switch" id="fwd-auto-switch"><span class="wb-switch-thumb"></span></span>
+                </label>
+              </div>
+              <div class="wb-table-wrap wb-scroll-table">
+                <table class="wb-table">
+                  <thead>
+                    <tr>
+                      <th>备注 / 协议</th>
+                      <th>本地监听地址</th>
+                      <th>本地监听端口</th>
+                      <th>目标虚拟 IP</th>
+                      <th>目标服务端口</th>
+                      <th>状态</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="fwd-tbody">
+                    <tr><td colspan="7" class="wb-center wb-muted wb-xs">暂无持久化端口转发规则</td></tr>
+                  </tbody>
+                </table>
+              </div>
             </div>
           </div>
 

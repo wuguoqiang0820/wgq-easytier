@@ -92,16 +92,17 @@ func cmdServe(args []string) error {
 		return err
 	}
 	defer a.Close()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	a.StartBackgroundSync()
+	a.AutoJoinSavedMeshes(ctx)
 
 	srv := &http.Server{
 		Addr:              *addr,
 		Handler:           newWebHandler(a),
 		ReadHeaderTimeout: 15 * time.Second,
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	go func() {
 		<-ctx.Done()

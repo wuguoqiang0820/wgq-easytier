@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -148,9 +149,55 @@ func (c *Client) ChangePassword(ctx context.Context, oldPass, newPass string) er
 }
 
 func (c *Client) MeshProfile(ctx context.Context) (MeshProfile, error) {
+	return c.MeshProfileForDevice(ctx, "", "")
+}
+
+func (c *Client) MeshProfileForDevice(ctx context.Context, deviceID, hostname string) (MeshProfile, error) {
+	endpoint := "/hub/api/v1/mesh/profile"
+	q := url.Values{}
+	if strings.TrimSpace(deviceID) != "" {
+		q.Set("device_id", strings.TrimSpace(deviceID))
+	}
+	if strings.TrimSpace(hostname) != "" {
+		q.Set("hostname", strings.TrimSpace(hostname))
+	}
+	if encoded := q.Encode(); encoded != "" {
+		endpoint += "?" + encoded
+	}
 	var out MeshProfile
-	err := c.do(ctx, http.MethodGet, "/hub/api/v1/mesh/profile", nil, &out)
+	err := c.do(ctx, http.MethodGet, endpoint, nil, &out)
 	return out, err
+}
+
+type LeaseListResult struct {
+	Leases      []DeviceLease `json:"leases"`
+	NetworkCIDR string        `json:"networkCidr"`
+	ServerIPv4  string        `json:"serverIpv4"`
+}
+
+func (c *Client) ListLeases(ctx context.Context) (LeaseListResult, error) {
+	var out LeaseListResult
+	err := c.do(ctx, http.MethodGet, "/hub/api/v1/mesh/leases", nil, &out)
+	return out, err
+}
+
+func (c *Client) UpdateLease(ctx context.Context, deviceID, ipv4 string, host *int) (DeviceLease, error) {
+	payload := map[string]any{}
+	if strings.TrimSpace(ipv4) != "" {
+		payload["ipv4"] = strings.TrimSpace(ipv4)
+	}
+	if host != nil {
+		payload["host"] = *host
+	}
+	var out struct {
+		Lease DeviceLease `json:"lease"`
+	}
+	err := c.do(ctx, http.MethodPut, "/hub/api/v1/mesh/leases/"+url.PathEscape(strings.TrimSpace(deviceID)), payload, &out)
+	return out.Lease, err
+}
+
+func (c *Client) DeleteLease(ctx context.Context, deviceID string) error {
+	return c.do(ctx, http.MethodDelete, "/hub/api/v1/mesh/leases/"+url.PathEscape(strings.TrimSpace(deviceID)), nil, nil)
 }
 
 func (c *Client) MeshTopology(ctx context.Context) (map[string]any, error) {

@@ -38,62 +38,72 @@ type ServerRecord struct {
 	Username           string                 `json:"username"`
 	Role               string                 `json:"role"` // admin | user
 	SessionToken       string                 `json:"sessionToken,omitempty"` // encrypted at rest
-	AssignedIPv4       string                 `json:"assignedIpv4,omitempty"`
-	NetworkName        string                 `json:"networkName,omitempty"`
-	LocalNoTun         bool                   `json:"localNoTun"`
-	LocalSocks5Proxy   string                 `json:"localSocks5Proxy,omitempty"`
-	LocalBypassHostTun bool                   `json:"localBypassHostTun"`
-	LocalProxyCIDRs    []string               `json:"localProxyCidrs,omitempty"`
-	LocalPortForwards  []easytier.PortForward `json:"localPortForwards,omitempty"`
-	AutoJoin           bool                   `json:"autoJoin"`
-	CreatedAt          time.Time              `json:"createdAt"`
-	UpdatedAt          time.Time              `json:"updatedAt"`
+	AssignedIPv4             string                 `json:"assignedIpv4,omitempty"`
+	NetworkName              string                 `json:"networkName,omitempty"`
+	LocalNoTun               bool                   `json:"localNoTun"`
+	LocalSocks5Proxy         string                 `json:"localSocks5Proxy,omitempty"`
+	LocalBypassHostTun       bool                   `json:"localBypassHostTun"`
+	LocalAutoRestoreForwards *bool                  `json:"localAutoRestoreForwards,omitempty"`
+	LocalProxyCIDRs          []string               `json:"localProxyCidrs,omitempty"`
+	LocalPortForwards        []easytier.PortForward `json:"localPortForwards,omitempty"`
+	AutoJoin                 bool                   `json:"autoJoin"`
+	CreatedAt                time.Time              `json:"createdAt"`
+	UpdatedAt                time.Time              `json:"updatedAt"`
 }
 
 // PublicServer is the safe API projection without the raw SessionToken.
 type PublicServer struct {
-	ID                 string                 `json:"id"`
-	Name               string                 `json:"name"`
-	Host               string                 `json:"host"`
-	HubPort            int                    `json:"hubPort"`
-	HubURL             string                 `json:"hubUrl"`
-	HubCertFingerprint string                 `json:"hubCertFingerprint,omitempty"`
-	Username           string                 `json:"username"`
-	Role               string                 `json:"role"`
-	LoggedIn           bool                   `json:"loggedIn"`
-	AssignedIPv4       string                 `json:"assignedIpv4,omitempty"`
-	NetworkName        string                 `json:"networkName,omitempty"`
-	LocalNoTun         bool                   `json:"localNoTun"`
-	LocalSocks5Proxy   string                 `json:"localSocks5Proxy,omitempty"`
-	LocalBypassHostTun bool                   `json:"localBypassHostTun"`
-	LocalProxyCIDRs    []string               `json:"localProxyCidrs,omitempty"`
-	LocalPortForwards  []easytier.PortForward `json:"localPortForwards,omitempty"`
-	AutoJoin           bool                   `json:"autoJoin"`
-	CreatedAt          time.Time              `json:"createdAt"`
-	UpdatedAt          time.Time              `json:"updatedAt"`
+	ID                       string                 `json:"id"`
+	Name                     string                 `json:"name"`
+	Host                     string                 `json:"host"`
+	HubPort                  int                    `json:"hubPort"`
+	HubURL                   string                 `json:"hubUrl"`
+	HubCertFingerprint       string                 `json:"hubCertFingerprint,omitempty"`
+	Username                 string                 `json:"username"`
+	Role                     string                 `json:"role"`
+	LoggedIn                 bool                   `json:"loggedIn"`
+	AssignedIPv4             string                 `json:"assignedIpv4,omitempty"`
+	NetworkName              string                 `json:"networkName,omitempty"`
+	LocalNoTun               bool                   `json:"localNoTun"`
+	LocalSocks5Proxy         string                 `json:"localSocks5Proxy,omitempty"`
+	LocalBypassHostTun       bool                   `json:"localBypassHostTun"`
+	LocalAutoRestoreForwards bool                   `json:"localAutoRestoreForwards"`
+	LocalProxyCIDRs          []string               `json:"localProxyCidrs,omitempty"`
+	LocalPortForwards        []easytier.PortForward `json:"localPortForwards,omitempty"`
+	AutoJoin                 bool                   `json:"autoJoin"`
+	CreatedAt                time.Time              `json:"createdAt"`
+	UpdatedAt                time.Time              `json:"updatedAt"`
+}
+
+func (r ServerRecord) AutoRestoreForwardsEnabled() bool {
+	if r.LocalAutoRestoreForwards == nil {
+		return true
+	}
+	return *r.LocalAutoRestoreForwards
 }
 
 func (r ServerRecord) Public() PublicServer {
 	return PublicServer{
-		ID:                 r.ID,
-		Name:               r.Name,
-		Host:               r.Host,
-		HubPort:            r.HubPort,
-		HubURL:             r.HubURL,
-		HubCertFingerprint: r.HubCertFingerprint,
-		Username:           r.Username,
-		Role:               r.Role,
-		LoggedIn:           strings.TrimSpace(r.SessionToken) != "",
-		AssignedIPv4:       r.AssignedIPv4,
-		NetworkName:        r.NetworkName,
-		LocalNoTun:         r.LocalNoTun,
-		LocalSocks5Proxy:   r.LocalSocks5Proxy,
-		LocalBypassHostTun: r.LocalBypassHostTun,
-		LocalProxyCIDRs:    append([]string(nil), r.LocalProxyCIDRs...),
-		LocalPortForwards:  append([]easytier.PortForward(nil), r.LocalPortForwards...),
-		AutoJoin:           r.AutoJoin,
-		CreatedAt:          r.CreatedAt,
-		UpdatedAt:          r.UpdatedAt,
+		ID:                       r.ID,
+		Name:                     r.Name,
+		Host:                     r.Host,
+		HubPort:                  r.HubPort,
+		HubURL:                   r.HubURL,
+		HubCertFingerprint:       r.HubCertFingerprint,
+		Username:                 r.Username,
+		Role:                     r.Role,
+		LoggedIn:                 strings.TrimSpace(r.SessionToken) != "",
+		AssignedIPv4:             r.AssignedIPv4,
+		NetworkName:              r.NetworkName,
+		LocalNoTun:               r.LocalNoTun,
+		LocalSocks5Proxy:         r.LocalSocks5Proxy,
+		LocalBypassHostTun:       r.LocalBypassHostTun,
+		LocalAutoRestoreForwards: r.AutoRestoreForwardsEnabled(),
+		LocalProxyCIDRs:          append([]string(nil), r.LocalProxyCIDRs...),
+		LocalPortForwards:        append([]easytier.PortForward(nil), r.LocalPortForwards...),
+		AutoJoin:                 r.AutoJoin,
+		CreatedAt:                r.CreatedAt,
+		UpdatedAt:                r.UpdatedAt,
 	}
 }
 
@@ -104,14 +114,16 @@ type Settings struct {
 
 type fileState struct {
 	Version  int             `json:"version"`
+	DeviceID string          `json:"deviceId,omitempty"`
 	Settings Settings        `json:"settings"`
 	Servers  []*ServerRecord `json:"servers"`
 }
 
 type Store struct {
-	home string
-	key  []byte
-	mu   sync.Mutex
+	home     string
+	key      []byte
+	deviceID string
+	mu       sync.Mutex
 }
 
 func DefaultHome() string {
@@ -142,18 +154,23 @@ func Open(home string) (*Store, error) {
 		return nil, err
 	}
 	s := &Store{home: home, key: key}
-	if _, err := os.Stat(s.statePath()); errors.Is(err, os.ErrNotExist) {
-		if err := s.update(func(st *fileState) error {
+	if err := s.update(func(st *fileState) error {
+		if st.Settings.EasyTierVersion == "" {
 			st.Settings.EasyTierVersion = easytier.DefaultVersion
-			return nil
-		}); err != nil {
-			return nil, err
 		}
+		if strings.TrimSpace(st.DeviceID) == "" {
+			st.DeviceID = newUUIDv4()
+		}
+		s.deviceID = st.DeviceID
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 	return s, nil
 }
 
 func (s *Store) Home() string           { return s.home }
+func (s *Store) DeviceID() string       { return s.deviceID }
 func (s *Store) CacheDir() string       { return filepath.Join(s.home, "cache") }
 func (s *Store) RunDir() string         { return filepath.Join(s.home, "run") }
 func (s *Store) KnownHostsPath() string { return filepath.Join(s.home, "known_hosts") }
@@ -337,8 +354,12 @@ func (s *Store) loadUnlocked() (*fileState, error) {
 
 func (s *Store) saveUnlocked(st *fileState) error {
 	st.Version = stateVersion
+	if strings.TrimSpace(st.DeviceID) == "" {
+		st.DeviceID = s.deviceID
+	}
 	encState := fileState{
 		Version:  st.Version,
+		DeviceID: st.DeviceID,
 		Settings: st.Settings,
 		Servers:  make([]*ServerRecord, 0, len(st.Servers)),
 	}
@@ -432,4 +453,13 @@ func newID(prefix string) string {
 	buf := make([]byte, 6)
 	_, _ = io.ReadFull(rand.Reader, buf)
 	return prefix + "_" + base64.RawURLEncoding.EncodeToString(buf)
+}
+
+func newUUIDv4() string {
+	var b [16]byte
+	_, _ = io.ReadFull(rand.Reader, b[:])
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
+		b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }

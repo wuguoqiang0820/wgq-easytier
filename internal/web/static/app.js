@@ -190,6 +190,82 @@ function renderActivePanel() {
     .map((x) => `${x.proto || 'tcp'},${x.bindAddr},${x.dstAddr}${x.comment ? ',' + x.comment : ''}`)
     .join('\n');
   syncSwitches();
+  renderForwardsTable(item);
+}
+
+function splitHostPort(addr) {
+  const s = String(addr || '').trim();
+  const idx = s.lastIndexOf(':');
+  if (idx <= 0) return { host: s || '-', port: '-' };
+  return { host: s.slice(0, idx), port: s.slice(idx + 1) };
+}
+
+function renderForwardsTable(item) {
+  const tbody = $('#fwd-tbody');
+  const badge = $('#fwd-summary-badge');
+  if (!tbody || !item) return;
+  const s = item.server;
+  const r = item.runner || {};
+  const list = Array.isArray(s.localPortForwards) ? s.localPortForwards : [];
+  const enabled = s.localAutoRestoreForwards !== false;
+  const fwdInput = $('#fwd-auto-toggle');
+  const fwdSwitch = $('#fwd-auto-switch');
+  if (fwdInput) fwdInput.checked = enabled;
+  if (fwdSwitch) fwdSwitch.classList.toggle('is-on', enabled);
+  if (badge) {
+    badge.className = `wb-badge ${enabled ? 'wb-badge-ok' : 'wb-badge-warn'}`;
+    badge.textContent = `${enabled ? '已开启' : '已暂停'} · ${list.length} 条`;
+  }
+  if (!list.length) {
+    tbody.innerHTML = '<tr><td colspan="7" class="wb-center wb-muted wb-xs">暂无持久化端口转发规则（可在上方节点点「转发」或在「本机接入与子网共享」中添加）</td></tr>';
+    return;
+  }
+  tbody.innerHTML = list.map((f, idx) => {
+    const bind = splitHostPort(f.bindAddr);
+    const dst = splitHostPort(f.dstAddr);
+    const localEntry = `${bind.host}:${bind.port}`;
+    const bindHint = bind.host === '0.0.0.0' ? '局域网可达' : '仅本机';
+    const stBadge = enabled
+      ? `<span class="wb-badge ${r.running ? 'wb-badge-ok' : 'wb-badge-info'}">${r.running ? '生效中' : '待入网生效'}</span>`
+      : '<span class="wb-badge wb-badge-warn">已暂停</span>';
+    return `
+      <tr>
+        <td><div class="wb-row"><span class="wb-strong">${esc(f.comment || `规则 #${idx + 1}`)}</span><span class="wb-badge wb-badge-subtle wb-mono">${esc(String(f.proto || 'tcp').toUpperCase())}</span></div></td>
+        <td><div class="wb-row"><span class="wb-mono">${esc(bind.host)}</span><span class="wb-xs wb-muted">${bindHint}</span></div></td>
+        <td class="wb-mono wb-strong">:${esc(bind.port)}</td>
+        <td class="wb-mono">${esc(dst.host)}</td>
+        <td class="wb-mono">:${esc(dst.port)}</td>
+        <td>${stBadge}</td>
+        <td><div class="wb-actions">
+          <button type="button" class="wb-btn wb-btn-ghost wb-btn-xs" data-copy-fwd="${esc(localEntry)}">复制 ${esc(localEntry)}</button>
+          <button type="button" class="wb-btn wb-btn-danger wb-btn-xs" data-del-fwd="${idx}">删除</button>
+        </div></td>
+      </tr>
+    `;
+  }).join('');
+
+  tbody.querySelectorAll('[data-copy-fwd]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const val = btn.getAttribute('data-copy-fwd');
+      try { await navigator.clipboard.writeText(val); toast(`已复制 ${val}`); }
+      catch { toast(`请手动复制: ${val}`, true); }
+    });
+  });
+  tbody.querySelectorAll('[data-del-fwd]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const idx = Number.parseInt(btn.getAttribute('data-del-fwd'), 10);
+      const next = list.filter((_, i) => i !== idx);
+      if (!confirm(`确定删除端口转发 ${list[idx]?.bindAddr} → ${list[idx]?.dstAddr}？`)) return;
+      try {
+        await api(`/api/v1/servers/${s.id}/mesh/prefs`, {
+          method: 'PUT',
+          body: JSON.stringify({ localPortForwards: next }),
+        });
+        toast('已删除转发规则');
+        await refreshServers();
+      } catch (err) { toast(err.message, true); }
+    });
+  });
 }
 
 function formatBytes(n) {
@@ -270,7 +346,7 @@ function renderFlowDiagram(item, topo) {
   const bypassEnabled = Boolean(runner.running ? runner.bypassHostTun : server.localBypassHostTun);
   const noTunEnabled = Boolean(runner.running ? runner.noTun : server.localNoTun);
   const socks5Addr = (runner.running ? runner.socks5Proxy : server.localSocks5Proxy) || '';
-  const forwardsCount = (server.localPortForwards || []).length;
+  const forwardsCount = server.localAutoRestoreForwards === false ? 0 : (server.localPortForwards || []).length;
 
   const entryTitle = noTunEnabled
     ? (socks5Addr ? 'SOCKS5 内网入口' : (forwardsCount ? `端口转发 (${forwardsCount} 条)` : 'No-TUN 入口'))
@@ -422,6 +498,42 @@ async function refreshTopology() {
     $('#local-logs').textContent = (logs.logs || []).join('\n') || '尚未启动本地 EasyTier 实例。';
     renderFlowDiagram(item, topo);
     const peers = (topo.local?.peers?.length ? topo.local.peers : topo.remote?.topology?.peers) || [];
+    const leases = Array.isArray(topo.remote?.leases) ? topo.remote.leases : [];
+    const localDeviceId = topo.host?.deviceId || '';
+    const networkCidr = topo.remote?.networkCidr || '10.144.144.0/24';
+    const bareIp = (v) => String(v || '').split('/')[0].trim();
+    const leaseByIp = new Map();
+    leases.forEach((l) => {
+      const ip = bareIp(l.ipv4);
+      if (ip) leaseByIp.set(ip, l);
+    });
+    const seenKeys = new Set();
+    const rows = peers.map((p) => {
+      const ip = bareIp(p.ipv4);
+      const lease = leaseByIp.get(ip) || null;
+      if (lease) seenKeys.add(lease.deviceKey || lease.deviceId);
+      return {
+        online: true,
+        peer: p,
+        lease,
+        hostname: p.hostname || lease?.hostname || '-',
+        ipv4: ip || '-',
+        isLocal: Boolean(p.cost === 'Local' || (lease && localDeviceId && lease.deviceId === localDeviceId)),
+      };
+    });
+    leases.forEach((l) => {
+      const k = l.deviceKey || l.deviceId;
+      if (seenKeys.has(k)) return;
+      rows.push({
+        online: false,
+        peer: null,
+        lease: l,
+        hostname: l.hostname || l.deviceId || '-',
+        ipv4: bareIp(l.ipv4) || '-',
+        isLocal: Boolean(localDeviceId && l.deviceId === localDeviceId),
+      });
+    });
+
     const direct = peers.filter((p) => p.isDirectP2p).length;
     $('#stat-peers').textContent = String(peers.length);
     $('#stat-p2p').textContent = `${direct} / ${peers.length}`;
@@ -429,21 +541,117 @@ async function refreshTopology() {
     $('#hero-p2p-badge').textContent = `P2P ${direct}`;
 
     const tbody = $('#topo-tbody');
-    if (!peers.length) {
+    if (!rows.length) {
       tbody.innerHTML = '<tr><td colspan="7" class="wb-center wb-muted">暂未发现在线节点（加入共享内网后自动刷新）</td></tr>';
       return;
     }
-    tbody.innerHTML = peers.map((p) => `
-      <tr>
-        <td class="wb-strong">${esc(p.hostname || '-')}</td>
-        <td class="wb-mono">${esc(p.ipv4 || '-')}</td>
-        <td><span class="wb-badge ${p.isDirectP2p ? 'wb-badge-ok' : 'wb-badge-warn'}">${esc(p.cost || '-')}</span></td>
-        <td class="wb-mono">${esc(p.latencyMs || '-')}</td>
-        <td class="wb-xs wb-muted">${esc(p.natType || '-')}</td>
-        <td class="wb-mono wb-xs">${esc(p.tunnelProto || '-')}</td>
-        <td class="wb-mono wb-xs">${esc(p.rxBytes || '0')} / ${esc(p.txBytes || '0')}</td>
-      </tr>
-    `).join('');
+    tbody.innerHTML = rows.map((row) => {
+      const p = row.peer;
+      const l = row.lease;
+      const badges = [
+        row.isLocal ? '<span class="wb-badge wb-badge-info">本机</span>' : '',
+        l?.pinned ? '<span class="wb-badge wb-badge-ok">固定</span>' : '',
+      ].filter(Boolean).join(' ');
+      const copyBtn = row.ipv4 && row.ipv4 !== '-'
+        ? `<button type="button" class="wb-btn wb-btn-ghost wb-btn-xs" data-copy-ip="${esc(row.ipv4)}">复制</button>`
+        : '';
+      const editBtn = l
+        ? `<button type="button" class="wb-btn wb-btn-xs" data-edit-lease="${esc(l.deviceId)}" data-cur-ip="${esc(l.ipv4)}" data-cidr="${esc(networkCidr)}">修改 IP</button>`
+        : '';
+      const fwdBtn = (!row.isLocal && row.ipv4 && row.ipv4 !== '-')
+        ? `<button type="button" class="wb-btn wb-btn-xs" data-add-fwd-ip="${esc(row.ipv4)}" data-add-fwd-host="${esc(row.hostname)}">转发</button>`
+        : '';
+      const relBtn = (l && !row.online)
+        ? `<button type="button" class="wb-btn wb-btn-danger wb-btn-xs" data-del-lease="${esc(l.deviceId)}" data-cur-ip="${esc(l.ipv4)}">释放 IP</button>`
+        : '';
+      return `
+        <tr>
+          <td>
+            <div class="wb-row"><span class="wb-strong">${esc(row.hostname)}</span>${badges}</div>
+            ${l ? `<div class="wb-xs wb-muted wb-mono">${esc(`${l.username || ''} · ${String(l.deviceId || '').slice(0, 8)}`)}</div>` : ''}
+          </td>
+          <td><div class="wb-row"><span class="wb-mono">${esc(row.ipv4)}</span>${copyBtn}</div></td>
+          <td>${row.online
+            ? `<span class="wb-badge ${p?.isDirectP2p ? 'wb-badge-ok' : 'wb-badge-warn'}">${esc(p?.cost || '在线')}</span>`
+            : '<span class="wb-badge wb-badge-subtle">离线租约</span>'}</td>
+          <td class="wb-mono">${esc(row.online ? (p?.latencyMs || '-') : '-')}</td>
+          <td class="wb-xs wb-muted wb-mono">${esc(row.online ? `${p?.natType || '-'} · ${p?.tunnelProto || '-'}` : '离线')}</td>
+          <td class="wb-mono wb-xs">${esc(row.online ? `${p?.rxBytes || '0'} / ${p?.txBytes || '0'}` : '-')}</td>
+          <td><div class="wb-actions">${editBtn}${fwdBtn}${relBtn}</div></td>
+        </tr>
+      `;
+    }).join('');
+
+    tbody.querySelectorAll('[data-copy-ip]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const ip = btn.getAttribute('data-copy-ip');
+        try { await navigator.clipboard.writeText(ip); toast(`已复制 ${ip}`); }
+        catch { toast(`请手动复制: ${ip}`, true); }
+      });
+    });
+    tbody.querySelectorAll('[data-edit-lease]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const devId = btn.getAttribute('data-edit-lease');
+        const curIp = btn.getAttribute('data-cur-ip') || '';
+        const cidr = btn.getAttribute('data-cidr') || '10.144.144.0/24';
+        const prefix = (curIp.split('/')[0] || cidr.split('/')[0]).split('.').slice(0, 3).join('.');
+        const curHost = (curIp.split('/')[0] || '').split('.')[3] || '10';
+        const raw = prompt(`修改固定 IP（${prefix}.[主机号 2-254]，网段 ${cidr}）：`, curHost);
+        if (raw === null) return;
+        const host = Number.parseInt(raw.trim(), 10);
+        if (!Number.isInteger(host) || host < 2 || host > 254) {
+          toast('请输入合法主机号 (2 - 254)', true);
+          return;
+        }
+        try {
+          const res = await api(`/api/v1/servers/${item.server.id}/mesh/leases/${encodeURIComponent(devId)}`, {
+            method: 'PUT',
+            body: JSON.stringify({ host }),
+          });
+          toast(res?.reloaded ? `本机固定 IP 已更新为 ${res.lease.ipv4} 并热重载` : `固定 IP 已更新为 ${res.lease.ipv4}`);
+          await refreshServers();
+          await refreshTopology();
+        } catch (err) { toast(err.message, true); }
+      });
+    });
+    tbody.querySelectorAll('[data-add-fwd-ip]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const dstIp = btn.getAttribute('data-add-fwd-ip') || '';
+        const hostName = btn.getAttribute('data-add-fwd-host') || dstIp;
+        const existing = Array.isArray(item.server.localPortForwards) ? item.server.localPortForwards : [];
+        const used = new Set(existing.map((f) => Number.parseInt(splitHostPort(f.bindAddr).port, 10)));
+        let localPort = 22118;
+        while (used.has(localPort) && localPort < 65500) localPort += 1;
+        const raw = prompt(`为 ${hostName} (${dstIp}) 添加持久化转发（格式：本地监听地址:本地端口,目标端口）：`, `127.0.0.1:${localPort},21118`);
+        if (!raw) return;
+        const [bindAddr, dstPort] = raw.split(',').map((x) => x.trim());
+        if (!bindAddr || !dstPort) { toast('格式错误，应为 127.0.0.1:22118,21118', true); return; }
+        const next = [
+          ...existing.filter((f) => !(f.proto === 'tcp' && f.bindAddr === bindAddr)),
+          { proto: 'tcp', bindAddr, dstAddr: `${dstIp}:${dstPort}`, comment: `rustdesk-${hostName}` },
+        ];
+        try {
+          await api(`/api/v1/servers/${item.server.id}/mesh/prefs`, {
+            method: 'PUT',
+            body: JSON.stringify({ localPortForwards: next, localAutoRestoreForwards: true }),
+          });
+          toast(`已添加持久转发 ${bindAddr} → ${dstIp}:${dstPort}`);
+          await refreshServers();
+        } catch (err) { toast(err.message, true); }
+      });
+    });
+    tbody.querySelectorAll('[data-del-lease]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const devId = btn.getAttribute('data-del-lease');
+        const curIp = btn.getAttribute('data-cur-ip') || '';
+        if (!confirm(`确定释放固定 IP ${curIp}？`)) return;
+        try {
+          await api(`/api/v1/servers/${item.server.id}/mesh/leases/${encodeURIComponent(devId)}`, { method: 'DELETE' });
+          toast(`已释放固定 IP ${curIp}`);
+          await refreshTopology();
+        } catch (err) { toast(err.message, true); }
+      });
+    });
   } catch (err) {
     toast(err.message, true);
   }
@@ -536,6 +744,28 @@ $('#prefs-form').addEventListener('submit', async (e) => {
     await refreshServers();
     if (res?.reloaded) setTimeout(refreshTopology, 1200);
   } catch (err) { toast(err.message, true); }
+});
+
+$('#fwd-auto-switch')?.addEventListener('click', async () => {
+  const item = currentItem();
+  const inp = $('#fwd-auto-toggle');
+  if (!item || !inp) return;
+  const nextVal = !inp.checked;
+  inp.checked = nextVal;
+  $('#fwd-auto-switch').classList.toggle('is-on', nextVal);
+  try {
+    const res = await api(`/api/v1/servers/${item.server.id}/mesh/prefs`, {
+      method: 'PUT',
+      body: JSON.stringify({ localAutoRestoreForwards: nextVal }),
+    });
+    toast(nextVal
+      ? (res?.reloaded ? '已开启持久化端口转发并热重载生效' : '已开启持久化端口转发')
+      : (res?.reloaded ? '已暂停端口转发（规则已保留）' : '已关闭持久化端口转发（规则已保留）'));
+    await refreshServers();
+  } catch (err) {
+    toast(err.message, true);
+    await refreshServers();
+  }
 });
 
 // SSH Private Key picker + live fingerprint inspection

@@ -481,7 +481,7 @@ window.__ModuleLoader__.load({
       const bypassEnabled = Boolean(runner?.running ? runner?.bypassHostTun : server.localBypassHostTun);
       const noTunEnabled = Boolean(runner?.running ? runner?.noTun : server.localNoTun);
       const socks5Addr = (runner?.running ? runner?.socks5Proxy : server.localSocks5Proxy) || '';
-      const forwardsCount = (server.localPortForwards || []).length;
+      const forwardsCount = server.localAutoRestoreForwards === false ? 0 : (server.localPortForwards || []).length;
 
       const entryTitle = noTunEnabled
         ? (socks5Addr ? 'SOCKS5 内网入口' : (forwardsCount ? `端口转发 (${forwardsCount} 条)` : 'No-TUN 入口'))
@@ -689,6 +689,10 @@ window.__ModuleLoader__.load({
       const [pwModal, setPwModal] = useState(false);
       const [oldPw, setOldPw] = useState('');
       const [newPw, setNewPw] = useState('');
+      const [ipModal, setIpModal] = useState(null); // { deviceId, hostname, currentIp, prefix, hostOctet, isLocal }
+      const [ipBusy, setIpBusy] = useState(false);
+      const [fwdModal, setFwdModal] = useState(null); // { hostname, targetIp, proto, bindHost, localPort, remotePort, comment }
+      const [fwdBusy, setFwdBusy] = useState(false);
 
       const active = items.find((x) => x.server.id === selectedId) || items[0] || null;
       const activeId = active?.server.id || '';
@@ -781,6 +785,218 @@ window.__ModuleLoader__.load({
         }
       };
 
+      const copyText = async (txt) => {
+        const clean = String(txt || '').split('/')[0].trim();
+        if (!clean || clean === '-') return;
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(clean);
+          } else {
+            const ta = document.createElement('textarea');
+            ta.value = clean;
+            document.body.appendChild(ta);
+            ta.select();
+            document.execCommand('copy');
+            document.body.removeChild(ta);
+          }
+          showToast(`已复制 ${clean}`);
+        } catch {
+          showToast(`复制失败，请手动复制: ${clean}`, 'err');
+        }
+      };
+
+      const openEditIpModal = (lease, isLocal, networkCidr) => {
+        const bare = String(lease.ipv4 || '').split('/')[0].trim();
+        const parts = bare.split('.');
+        const cidrPrefix = String(networkCidr || '10.144.144.0/24').split('/')[0].split('.').slice(0, 3).join('.');
+        const prefix = parts.length === 4 ? parts.slice(0, 3).join('.') : cidrPrefix;
+        const hostOctet = parts.length === 4 ? parts[3] : '10';
+        setIpModal({
+          deviceId: lease.deviceId,
+          hostname: lease.hostname || lease.deviceId,
+          currentIp: lease.ipv4,
+          prefix,
+          hostOctet,
+          isLocal,
+        });
+      };
+
+      const splitHostPort = (addr) => {
+        const s = String(addr || '').trim();
+        const idx = s.lastIndexOf(':');
+        if (idx <= 0) return { host: s || '-', port: '-' };
+        return { host: s.slice(0, idx), port: s.slice(idx + 1) };
+      };
+
+      const nextFreeLocalPort = (startPort) => {
+        const used = new Set(
+          (active?.server?.localPortForwards || []).map((f) => Number.parseInt(splitHostPort(f.bindAddr).port, 10)),
+        );
+        let p = startPort;
+        while (used.has(p) && p < 65500) p += 1;
+        return String(p);
+      };
+
+      const toggleAutoRestoreForwards = async (nextVal) => {
+        if (!active) return;
+        try {
+          const res = await apiFetch(`${API}/servers/${active.server.id}/mesh/prefs`, {
+            method: 'PUT',
+            body: { localAutoRestoreForwards: nextVal },
+          });
+          showToast(nextVal
+            ? (res?.reloaded ? '已开启持久化端口转发并热重载生效' : '已开启持久化端口转发（入网后自动恢复）')
+            : (res?.reloaded ? '已暂停端口转发（规则已保留）' : '已关闭持久化端口转发（规则已保留）'));
+          await refreshAll();
+        } catch (err) {
+          showToast(err.message, 'err');
+        }
+      };
+
+      const removeForwardRule = async (idx) => {
+        if (!active) return;
+        const existing = Array.isArray(active.server.localPortForwards) ? active.server.localPortForwards : [];
+        const target = existing[idx];
+        if (!target) return;
+        if (!confirm(`确定删除端口转发 ${target.bindAddr} → ${target.dstAddr}？`)) return;
+        const next = existing.filter((_, i) => i !== idx);
+        try {
+          const res = await apiFetch(`${API}/servers/${active.server.id}/mesh/prefs`, {
+            method: 'PUT',
+            body: { localPortForwards: next },
+          });
+          setPortForwards(next.map((x) => `${x.proto || 'tcp'},${x.bindAddr},${x.dstAddr}${x.comment ? ',' + x.comment : ''}`).join('\n'));
+          showToast(res?.reloaded ? '已删除转发规则并热重载' : '已删除转发规则');
+          await refreshAll();
+        } catch (err) {
+          showToast(err.message, 'err');
+        }
+      };
+
+      const submitEditIp = async (e) => {
+        e.preventDefault();
+        if (!active || !ipModal) return;
+        const hostNum = Number.parseInt(String(ipModal.hostOctet || '').trim(), 10);
+        if (!Number.isInteger(hostNum) || hostNum < 2 || hostNum > 254) {
+          showToast('请输入合法主机号 (2 - 254)', 'err');
+          return;
+        }
+        setIpBusy(true);
+        try {
+          const oldBare = String(ipModal.currentIp || '').split('/')[0].trim();
+          const res = await apiFetch(`${API}/servers/${active.server.id}/mesh/leases/${encodeURIComponent(ipModal.deviceId)}`, {
+            method: 'PUT',
+            body: { host: hostNum },
+          });
+          const nextIp = res?.lease?.ipv4 || `${ipModal.prefix}.${hostNum}/24`;
+          const newBare = String(nextIp).split('/')[0].trim();
+
+          // Sync any local port-forward rules targeting the old fixed IP
+          let syncedFwdCount = 0;
+          const existingFwds = Array.isArray(active.server.localPortForwards) ? active.server.localPortForwards : [];
+          if (oldBare && newBare && oldBare !== newBare && existingFwds.length) {
+            const updatedFwds = existingFwds.map((f) => {
+              const dst = splitHostPort(f.dstAddr);
+              if (dst.host === oldBare) {
+                syncedFwdCount += 1;
+                return { ...f, dstAddr: `${newBare}:${dst.port}` };
+              }
+              return f;
+            });
+            if (syncedFwdCount > 0) {
+              await apiFetch(`${API}/servers/${active.server.id}/mesh/prefs`, {
+                method: 'PUT',
+                body: { localPortForwards: updatedFwds },
+              });
+              setPortForwards(updatedFwds.map((x) => `${x.proto || 'tcp'},${x.bindAddr},${x.dstAddr}${x.comment ? ',' + x.comment : ''}`).join('\n'));
+            }
+          }
+
+          setIpModal(null);
+          const syncNote = syncedFwdCount > 0 ? `，已同步更新 ${syncedFwdCount} 条本地端口转发目标 IP` : '';
+          showToast(res?.reloaded
+            ? `本机固定 IP 已更新为 ${nextIp} 并热重载生效${syncNote}`
+            : `固定 IP 已更新为 ${nextIp}（目标设备 30 秒内自动同步）${syncNote}`);
+          await refreshAll();
+          setTimeout(() => refreshTopology(active.server.id), 1000);
+        } catch (err) {
+          showToast(err.message, 'err');
+        } finally {
+          setIpBusy(false);
+        }
+      };
+
+      const releaseLease = async (lease) => {
+        if (!active) return;
+        if (!confirm(`确定释放设备 ${lease.hostname || lease.deviceId} 占用的固定 IP (${lease.ipv4})？`)) return;
+        try {
+          await apiFetch(`${API}/servers/${active.server.id}/mesh/leases/${encodeURIComponent(lease.deviceId)}`, {
+            method: 'DELETE',
+          });
+          showToast(`已释放固定 IP ${lease.ipv4}`);
+          await refreshTopology(active.server.id);
+        } catch (err) {
+          showToast(err.message, 'err');
+        }
+      };
+
+      const openForwardModal = (hostname, rawIp) => {
+        const targetIp = String(rawIp || '').split('/')[0].trim();
+        if (!targetIp || targetIp === '-') return;
+        setFwdModal({
+          hostname: hostname || targetIp,
+          targetIp,
+          proto: 'tcp',
+          bindHost: '127.0.0.1',
+          localPort: nextFreeLocalPort(22118),
+          remotePort: '21118',
+          comment: `rustdesk-${hostname || targetIp}`,
+          persistAutoRestore: true,
+        });
+      };
+
+      const submitForward = async (e) => {
+        e.preventDefault();
+        if (!active || !fwdModal) return;
+        const bindAddr = `${String(fwdModal.bindHost || '127.0.0.1').trim()}:${String(fwdModal.localPort || '').trim()}`;
+        const dstAddr = `${fwdModal.targetIp}:${String(fwdModal.remotePort || '').trim()}`;
+        if (!fwdModal.localPort || !fwdModal.remotePort) {
+          showToast('请填写本地端口与目标端口', 'err');
+          return;
+        }
+        setFwdBusy(true);
+        try {
+          const existing = Array.isArray(active.server.localPortForwards) ? active.server.localPortForwards : [];
+          const next = [
+            ...existing.filter((f) => !(f.proto === fwdModal.proto && f.bindAddr === bindAddr)),
+            {
+              proto: fwdModal.proto || 'tcp',
+              bindAddr,
+              dstAddr,
+              comment: String(fwdModal.comment || '').trim(),
+            },
+          ];
+          const res = await apiFetch(`${API}/servers/${active.server.id}/mesh/prefs`, {
+            method: 'PUT',
+            body: {
+              localPortForwards: next,
+              localAutoRestoreForwards: fwdModal.persistAutoRestore !== false,
+            },
+          });
+          setFwdModal(null);
+          setPortForwards(next.map((x) => `${x.proto || 'tcp'},${x.bindAddr},${x.dstAddr}${x.comment ? ',' + x.comment : ''}`).join('\n'));
+          showToast(res?.reloaded
+            ? `已持久化转发 ${bindAddr} -> ${dstAddr} 并生效（重启自动恢复）`
+            : `已保存持久转发 ${bindAddr} -> ${dstAddr}（加入内网后自动生效）`);
+          await refreshAll();
+          if (res?.reloaded) setTimeout(() => refreshTopology(active.server.id), 1000);
+        } catch (err) {
+          showToast(err.message, 'err');
+        } finally {
+          setFwdBusy(false);
+        }
+      };
+
       const changePassword = async (e) => {
         e.preventDefault();
         if (!active) return;
@@ -811,6 +1027,43 @@ window.__ModuleLoader__.load({
       const localPeers = topo.local?.peers || [];
       const remotePeers = topo.remote?.topology?.peers || [];
       const peers = localPeers.length ? localPeers : remotePeers;
+      const leases = Array.isArray(topo.remote?.leases) ? topo.remote.leases : [];
+      const localDeviceId = topo.host?.deviceId || '';
+      const networkCidr = topo.remote?.networkCidr || '10.144.144.0/24';
+      const bareIp = (v) => String(v || '').split('/')[0].trim();
+      const leaseByIp = new Map();
+      leases.forEach((l) => {
+        const ip = bareIp(l.ipv4);
+        if (ip) leaseByIp.set(ip, l);
+      });
+      const seenLeaseKeys = new Set();
+      const mergedRows = peers.map((p) => {
+        const ip = bareIp(p.ipv4);
+        const lease = leaseByIp.get(ip) || null;
+        if (lease) seenLeaseKeys.add(lease.deviceKey || lease.deviceId);
+        return {
+          key: `peer-${ip || p.hostname}`,
+          online: true,
+          peer: p,
+          lease,
+          hostname: p.hostname || lease?.hostname || '-',
+          ipv4: ip || '-',
+          isLocal: Boolean(p.cost === 'Local' || (lease && localDeviceId && lease.deviceId === localDeviceId)),
+        };
+      });
+      leases.forEach((l) => {
+        const k = l.deviceKey || l.deviceId;
+        if (seenLeaseKeys.has(k)) return;
+        mergedRows.push({
+          key: `lease-${k}`,
+          online: false,
+          peer: null,
+          lease: l,
+          hostname: l.hostname || l.deviceId || '-',
+          ipv4: bareIp(l.ipv4) || '-',
+          isLocal: Boolean(localDeviceId && l.deviceId === localDeviceId),
+        });
+      });
       const directCount = peers.filter((p) => p.isDirectP2p).length;
       const s = active.server;
       const r = active.runner || {};
@@ -914,26 +1167,132 @@ window.__ModuleLoader__.load({
                 h('thead', null,
                   h('tr', null,
                     h('th', null, '成员设备'),
-                    h('th', null, '虚拟 IP'),
-                    h('th', null, '链路模式'),
+                    h('th', null, '固定 / 虚拟 IP'),
+                    h('th', null, '状态 / 链路'),
                     h('th', null, '延迟 (ms)'),
-                    h('th', null, 'NAT 类型'),
-                    h('th', null, '协议'),
+                    h('th', null, 'NAT / 协议'),
                     h('th', null, '收 / 发流量'),
+                    h('th', null, '操作'),
                   ),
                 ),
                 h('tbody', null,
-                  !peers.length
-                    ? h('tr', null, h('td', { colSpan: 7, className: 'et-center et-muted' }, r.running ? '已加入内网，等待对端节点上线或打洞同步...' : '点击上方「加入共享内网」后即可实时查看所有成员与 P2P 直连状态'))
-                    : peers.map((p, idx) => h('tr', { key: `${p.hostname}-${idx}` },
-                        h('td', { className: 'et-strong' }, p.hostname || '-'),
-                        h('td', { className: 'et-mono' }, p.ipv4 || '-'),
-                        h('td', null, h('span', { className: `et-badge ${p.isDirectP2p ? 'et-badge-ok' : 'et-badge-warn'}` }, p.cost || '-')),
-                        h('td', { className: 'et-mono' }, p.latencyMs || '-'),
-                        h('td', { className: 'et-xs et-muted' }, p.natType || '-'),
-                        h('td', { className: 'et-mono et-xs' }, p.tunnelProto || '-'),
-                        h('td', { className: 'et-mono et-xs' }, `${p.rxBytes || '0'} / ${p.txBytes || '0'}`),
-                      )),
+                  !mergedRows.length
+                    ? h('tr', null, h('td', { colSpan: 7, className: 'et-center et-muted' }, r.running ? '已加入内网，等待对端节点上线或打洞同步...' : '点击上方「加入共享内网」后即可实时查看所有成员、固定 IP 租约与 P2P 直连状态'))
+                    : mergedRows.map((row) => {
+                        const p = row.peer;
+                        const l = row.lease;
+                        return h('tr', { key: row.key },
+                          h('td', null,
+                            h('div', { className: 'et-row' },
+                              h('span', { className: 'et-strong' }, row.hostname),
+                              row.isLocal ? h('span', { className: 'et-badge et-badge-info' }, '本机') : null,
+                              l?.pinned ? h('span', { className: 'et-badge et-badge-ok' }, '固定') : null,
+                            ),
+                            l ? h('div', { className: 'et-xs et-muted et-mono' }, `${l.username || ''} · ${String(l.deviceId || '').slice(0, 8)}`) : null,
+                          ),
+                          h('td', null,
+                            h('div', { className: 'et-row' },
+                              h('span', { className: 'et-mono' }, row.ipv4),
+                              row.ipv4 && row.ipv4 !== '-'
+                                ? h('button', { type: 'button', className: 'et-btn et-btn-ghost et-btn-xs', onClick: () => copyText(row.ipv4) }, '复制')
+                                : null,
+                            ),
+                          ),
+                          h('td', null,
+                            row.online
+                              ? h('span', { className: `et-badge ${p?.isDirectP2p ? 'et-badge-ok' : 'et-badge-warn'}` }, p?.cost || '在线')
+                              : h('span', { className: 'et-badge et-badge-subtle' }, '离线租约'),
+                          ),
+                          h('td', { className: 'et-mono' }, row.online ? (p?.latencyMs || '-') : '-'),
+                          h('td', { className: 'et-xs et-muted et-mono' }, row.online ? `${p?.natType || '-'} · ${p?.tunnelProto || '-'}` : (l?.lastSeenAt ? `上次在线 ${String(l.lastSeenAt).slice(5, 16).replace('T', ' ')}` : '离线')),
+                          h('td', { className: 'et-mono et-xs' }, row.online ? `${p?.rxBytes || '0'} / ${p?.txBytes || '0'}` : '-'),
+                          h('td', null,
+                            h('div', { className: 'et-actions' },
+                              l ? h('button', { type: 'button', className: 'et-btn et-btn-xs', onClick: () => openEditIpModal(l, row.isLocal, networkCidr) }, '修改 IP') : null,
+                              (!row.isLocal && row.ipv4 && row.ipv4 !== '-')
+                                ? h('button', { type: 'button', className: 'et-btn et-btn-xs', onClick: () => openForwardModal(row.hostname, row.ipv4) }, '转发')
+                                : null,
+                              (l && !row.online)
+                                ? h('button', { type: 'button', className: 'et-btn et-btn-danger et-btn-xs', onClick: () => releaseLease(l) }, '释放 IP')
+                                : null,
+                            ),
+                          ),
+                        );
+                      }),
+                ),
+              ),
+            ),
+
+            h('div', { className: 'et-subcard et-stack' },
+              h('div', { className: 'et-row et-between' },
+                h('div', null,
+                  h('div', { className: 'et-row' },
+                    h('span', { className: 'et-strong' }, '本机持久化端口转发（RustDesk / RDP / SSH 直连入口）'),
+                    h('span', { className: `et-badge ${s.localAutoRestoreForwards !== false ? 'et-badge-ok' : 'et-badge-warn'}` },
+                      s.localAutoRestoreForwards !== false
+                        ? `已开启 · ${(s.localPortForwards || []).length} 条`
+                        : `已暂停 · ${(s.localPortForwards || []).length} 条`),
+                  ),
+                  h('div', { className: 'et-xs et-muted' }, '默认开启，重启 etdeck 自动恢复；展开展示完整 4 要素（本地监听地址 / 本地端口 / 目标虚拟 IP / 目标服务端口）。'),
+                ),
+                h(Switch, {
+                  checked: s.localAutoRestoreForwards !== false,
+                  onChange: toggleAutoRestoreForwards,
+                  label: '开关持久化端口转发',
+                }),
+              ),
+              h('div', { className: 'et-table-wrap et-scroll-table' },
+                h('table', { className: 'et-table' },
+                  h('thead', null,
+                    h('tr', null,
+                      h('th', null, '备注 / 协议'),
+                      h('th', null, '本地监听地址'),
+                      h('th', null, '本地监听端口'),
+                      h('th', null, '目标虚拟 IP'),
+                      h('th', null, '目标服务端口'),
+                      h('th', null, '状态'),
+                      h('th', null, '操作'),
+                    ),
+                  ),
+                  h('tbody', null,
+                    !(s.localPortForwards || []).length
+                      ? h('tr', null, h('td', { colSpan: 7, className: 'et-center et-muted et-xs' }, '暂无持久化端口转发。点击上方任意节点的「转发」按钮即可一键生成（例如 127.0.0.1:22118 → 10.144.144.10:21118 给 RustDesk 直连）。'))
+                      : (s.localPortForwards || []).map((f, idx) => {
+                          const bind = splitHostPort(f.bindAddr);
+                          const dst = splitHostPort(f.dstAddr);
+                          const enabled = s.localAutoRestoreForwards !== false;
+                          const localEntry = `${bind.host}:${bind.port}`;
+                          const bindHint = bind.host === '0.0.0.0' ? '局域网可达' : '仅本机';
+                          return h('tr', { key: `fwd-${idx}-${f.bindAddr}-${f.dstAddr}` },
+                            h('td', null,
+                              h('div', { className: 'et-row' },
+                                h('span', { className: 'et-strong' }, f.comment || `规则 #${idx + 1}`),
+                                h('span', { className: 'et-badge et-badge-subtle et-mono' }, String(f.proto || 'tcp').toUpperCase()),
+                              ),
+                            ),
+                            h('td', null,
+                              h('div', { className: 'et-row' },
+                                h('span', { className: 'et-mono' }, bind.host),
+                                h('span', { className: 'et-xs et-muted' }, bindHint),
+                              ),
+                            ),
+                            h('td', { className: 'et-mono et-strong' }, `:${bind.port}`),
+                            h('td', { className: 'et-mono' }, dst.host),
+                            h('td', { className: 'et-mono' }, `:${dst.port}`),
+                            h('td', null,
+                              enabled
+                                ? h('span', { className: `et-badge ${r.running ? 'et-badge-ok' : 'et-badge-info'}` }, r.running ? '生效中' : '待入网生效')
+                                : h('span', { className: 'et-badge et-badge-warn' }, '已暂停'),
+                            ),
+                            h('td', null,
+                              h('div', { className: 'et-actions' },
+                                h('button', { type: 'button', className: 'et-btn et-btn-ghost et-btn-xs', onClick: () => copyText(localEntry) }, `复制 ${localEntry}`),
+                                h('button', { type: 'button', className: 'et-btn et-btn-danger et-btn-xs', onClick: () => removeForwardRule(idx) }, '删除'),
+                              ),
+                            ),
+                          );
+                        }),
+                  ),
                 ),
               ),
             ),
@@ -1000,6 +1359,95 @@ window.__ModuleLoader__.load({
             h('div', { className: 'et-field' },
               h('label', { className: 'et-label' }, '新密码（至少 6 位）'),
               h('input', { className: 'et-input', type: 'password', required: true, minLength: 6, value: newPw, onChange: (e) => setNewPw(e.target.value) }),
+            ),
+          ),
+        ) : null,
+
+        ipModal ? h(Modal, {
+          title: `修改固定 IP · ${ipModal.hostname}`,
+          subtitle: `当前固定 IP: ${ipModal.currentIp}（网段 ${networkCidr}，保留位与已占用 IP 将被后端拦截）`,
+          onClose: () => setIpModal(null),
+          footer: [
+            h('button', { key: 'c', type: 'button', className: 'et-btn', onClick: () => setIpModal(null) }, '取消'),
+            h('button', { key: 's', type: 'submit', form: 'dshEtdeckEditIpForm', className: 'et-btn et-btn-primary', disabled: ipBusy }, ipBusy ? '校验保存中...' : '保存固定 IP'),
+          ],
+        },
+          h('form', { id: 'dshEtdeckEditIpForm', className: 'et-stack', onSubmit: submitEditIp },
+            h('div', { className: 'et-field' },
+              h('label', { className: 'et-label' }, '固定虚拟 IP（修改最后一位主机号）'),
+              h('div', { className: 'et-row' },
+                h('span', { className: 'et-mono et-strong' }, `${ipModal.prefix}.`),
+                h('input', {
+                  className: 'et-input et-mono',
+                  type: 'number',
+                  min: 2,
+                  max: 254,
+                  required: true,
+                  value: ipModal.hostOctet,
+                  onChange: (e) => setIpModal({ ...ipModal, hostOctet: e.target.value }),
+                }),
+              ),
+              h('div', { className: 'et-xs et-muted' }, ipModal.isLocal
+                ? '本机保存后将自动重写配置并平滑热重载 easytier-core。'
+                : '远端设备将在下一次 30 秒心跳同步时自动切换，也可在远端手动点重新加入立即生效。'),
+            ),
+          ),
+        ) : null,
+
+        fwdModal ? h(Modal, {
+          title: `添加持久化端口转发 · ${fwdModal.hostname}`,
+          subtitle: `目标固定 IP: ${fwdModal.targetIp}（规则将持久化保存，重启 etdeck 自动恢复）`,
+          onClose: () => setFwdModal(null),
+          footer: [
+            h('button', { key: 'c', type: 'button', className: 'et-btn', onClick: () => setFwdModal(null) }, '取消'),
+            h('button', { key: 's', type: 'submit', form: 'dshEtdeckFwdForm', className: 'et-btn et-btn-primary', disabled: fwdBusy }, fwdBusy ? '保存中...' : '保存并生效'),
+          ],
+        },
+          h('form', { id: 'dshEtdeckFwdForm', className: 'et-stack', onSubmit: submitForward },
+            h('div', { className: 'et-actions' },
+              h('button', { type: 'button', className: 'et-btn et-btn-xs', onClick: () => setFwdModal({ ...fwdModal, proto: 'tcp', localPort: nextFreeLocalPort(22118), remotePort: '21118', comment: `rustdesk-${fwdModal.hostname}` }) }, 'RustDesk (22118→21118)'),
+              h('button', { type: 'button', className: 'et-btn et-btn-xs', onClick: () => setFwdModal({ ...fwdModal, proto: 'tcp', localPort: nextFreeLocalPort(13389), remotePort: '3389', comment: `rdp-${fwdModal.hostname}` }) }, 'RDP (13389→3389)'),
+              h('button', { type: 'button', className: 'et-btn et-btn-xs', onClick: () => setFwdModal({ ...fwdModal, proto: 'tcp', localPort: nextFreeLocalPort(10022), remotePort: '22', comment: `ssh-${fwdModal.hostname}` }) }, 'SSH (10022→22)'),
+            ),
+            h('div', { className: 'et-subcard et-xs et-mono' },
+              `映射预览: ${String(fwdModal.proto || 'tcp').toUpperCase()}  ${fwdModal.bindHost || '127.0.0.1'}:${fwdModal.localPort || '?'}  →  ${fwdModal.targetIp}:${fwdModal.remotePort || '?'}`,
+            ),
+            h('div', { className: 'et-grid-2' },
+              h('div', { className: 'et-field' },
+                h('label', { className: 'et-label' }, '协议'),
+                h('select', { className: 'et-select', value: fwdModal.proto, onChange: (e) => setFwdModal({ ...fwdModal, proto: e.target.value }) },
+                  h('option', { value: 'tcp' }, 'TCP'),
+                  h('option', { value: 'udp' }, 'UDP'),
+                ),
+              ),
+              h('div', { className: 'et-field' },
+                h('label', { className: 'et-label' }, '本地监听地址'),
+                h('select', { className: 'et-select', value: fwdModal.bindHost, onChange: (e) => setFwdModal({ ...fwdModal, bindHost: e.target.value }) },
+                  h('option', { value: '127.0.0.1' }, '127.0.0.1（仅本机）'),
+                  h('option', { value: '0.0.0.0' }, '0.0.0.0（局域网可达）'),
+                ),
+              ),
+            ),
+            h('div', { className: 'et-grid-2' },
+              h('div', { className: 'et-field' },
+                h('label', { className: 'et-label' }, '本地端口'),
+                h('input', { className: 'et-input et-mono', type: 'number', min: 1, max: 65535, required: true, value: fwdModal.localPort, onChange: (e) => setFwdModal({ ...fwdModal, localPort: e.target.value }) }),
+              ),
+              h('div', { className: 'et-field' },
+                h('label', { className: 'et-label' }, `目标端口 (${fwdModal.targetIp})`),
+                h('input', { className: 'et-input et-mono', type: 'number', min: 1, max: 65535, required: true, value: fwdModal.remotePort, onChange: (e) => setFwdModal({ ...fwdModal, remotePort: e.target.value }) }),
+              ),
+            ),
+            h('div', { className: 'et-field' },
+              h('label', { className: 'et-label' }, '备注'),
+              h('input', { className: 'et-input', value: fwdModal.comment, onChange: (e) => setFwdModal({ ...fwdModal, comment: e.target.value }) }),
+            ),
+            h('div', { className: 'et-subcard et-row et-between' },
+              h('div', null,
+                h('div', { className: 'et-strong' }, '启用持久化转发（重启 etdeck 自动恢复）'),
+                h('div', { className: 'et-xs et-muted' }, '开启后重启本机 etdeck 自动恢复此端口映射，RustDesk / RDP 直连本地端口即可。'),
+              ),
+              h(Switch, { checked: fwdModal.persistAutoRestore !== false, onChange: (v) => setFwdModal({ ...fwdModal, persistAutoRestore: v }), label: '切换持久化端口转发' }),
             ),
           ),
         ) : null,

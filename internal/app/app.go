@@ -74,6 +74,34 @@ func (a *App) StartBackgroundSync() {
 	}()
 }
 
+func (a *App) localDeviceHostname(username string) string {
+	localHost, _ := os.Hostname()
+	if localHost == "" {
+		localHost = "device"
+	}
+	return fmt.Sprintf("%s-%s", username, sanitizeNodeLabel(localHost))
+}
+
+// AutoJoinSavedMeshes restores previously joined meshes (AutoJoin=true) asynchronously
+// when `etdeck serve` starts, automatically restoring fixed IP tunnels and port forwards.
+func (a *App) AutoJoinSavedMeshes(ctx context.Context) {
+	list, err := a.Store.ListServers()
+	if err != nil {
+		return
+	}
+	for _, srv := range list {
+		if !srv.AutoJoin || strings.TrimSpace(srv.SessionToken) == "" {
+			continue
+		}
+		serverID := srv.ID
+		go func() {
+			joinCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+			defer cancel()
+			_, _, _ = a.JoinMesh(joinCtx, serverID)
+		}()
+	}
+}
+
 func (a *App) syncRunningMeshes(ctx context.Context) {
 	statuses := a.Manager.AllStatuses()
 	for serverID, st := range statuses {
@@ -86,7 +114,7 @@ func (a *App) syncRunningMeshes(ctx context.Context) {
 			continue
 		}
 		hc := hub.NewClient(srv.HubURL, srv.SessionToken, srv.HubCertFingerprint)
-		prof, err := hc.MeshProfile(ctx)
+		prof, err := hc.MeshProfileForDevice(ctx, a.Store.DeviceID(), a.localDeviceHostname(srv.Username))
 		if err != nil {
 			var apiErr *hub.APIError
 			if errors.As(err, &apiErr) && (apiErr.Status == 401 || apiErr.Status == 403) {
@@ -99,7 +127,16 @@ func (a *App) syncRunningMeshes(ctx context.Context) {
 			}
 			continue
 		}
-		if prof.ConfigRevision > st.ConfigRevision {
+		ipChanged := strings.TrimSpace(prof.AssignedIPv4) != "" && strings.TrimSpace(prof.AssignedIPv4) != strings.TrimSpace(st.VirtualIP)
+		if prof.ConfigRevision > st.ConfigRevision || ipChanged {
+			if prof.AssignedIPv4 != "" && prof.AssignedIPv4 != srv.AssignedIPv4 {
+				_, _ = a.Store.UpdateServer(serverID, func(r *store.ServerRecord) error {
+					r.NetworkName = prof.NetworkName
+					r.AssignedIPv4 = prof.AssignedIPv4
+					return nil
+				})
+				srv.AssignedIPv4 = prof.AssignedIPv4
+			}
 			_, _ = a.startWithProfile(ctx, *srv, prof)
 		}
 	}
@@ -196,20 +233,22 @@ func (a *App) LoginServer(ctx context.Context, req LoginRequest) (store.PublicSe
 	if authRes.Profile.DefaultClientNoTun {
 		defaultSocks5 = "socks5://127.0.0.1:10880"
 	}
+	defaultAutoRestoreForwards := true
 	saved, err := a.Store.UpsertServer(store.ServerRecord{
-		Name:               name,
-		Host:               host,
-		HubPort:            port,
-		HubURL:             hubURL,
-		HubCertFingerprint: fp,
-		Username:           authRes.User.Username,
-		Role:               authRes.User.Role,
-		SessionToken:       authRes.Token,
-		AssignedIPv4:       authRes.User.AssignedIPv4,
-		NetworkName:        authRes.Profile.NetworkName,
-		LocalNoTun:         authRes.Profile.DefaultClientNoTun,
-		LocalSocks5Proxy:   defaultSocks5,
-		LocalBypassHostTun: true,
+		Name:                     name,
+		Host:                     host,
+		HubPort:                  port,
+		HubURL:                   hubURL,
+		HubCertFingerprint:       fp,
+		Username:                 authRes.User.Username,
+		Role:                     authRes.User.Role,
+		SessionToken:             authRes.Token,
+		AssignedIPv4:             authRes.User.AssignedIPv4,
+		NetworkName:              authRes.Profile.NetworkName,
+		LocalNoTun:               authRes.Profile.DefaultClientNoTun,
+		LocalSocks5Proxy:         defaultSocks5,
+		LocalBypassHostTun:       true,
+		LocalAutoRestoreForwards: &defaultAutoRestoreForwards,
 	})
 	if err != nil {
 		return store.PublicServer{}, hub.MeshProfile{}, err
@@ -255,19 +294,21 @@ func (a *App) ListServers() ([]map[string]any, error) {
 }
 
 // JoinMesh pulls the latest shared EasyTier intranet profile from the remote Hub
+// (binding a persistent fixed IP lease for this device_id when supported by Hub)
 // and starts the local easytier-core daemon to join the entire shared intranet.
 func (a *App) JoinMesh(ctx context.Context, serverID string) (easytier.RunnerStatus, hub.MeshProfile, error) {
 	srv, hc, err := a.hubClientFor(serverID)
 	if err != nil {
 		return easytier.RunnerStatus{}, hub.MeshProfile{}, err
 	}
-	prof, err := hc.MeshProfile(ctx)
+	prof, err := hc.MeshProfileForDevice(ctx, a.Store.DeviceID(), a.localDeviceHostname(srv.Username))
 	if err != nil {
 		return easytier.RunnerStatus{}, hub.MeshProfile{}, fmt.Errorf("从远程 Hub 拉取内网配置失败: %w", err)
 	}
 	_, _ = a.Store.UpdateServer(srv.ID, func(r *store.ServerRecord) error {
 		r.NetworkName = prof.NetworkName
 		r.AssignedIPv4 = prof.AssignedIPv4
+		r.AutoJoin = true
 		return nil
 	})
 	srv.NetworkName = prof.NetworkName
@@ -288,11 +329,7 @@ func (a *App) startWithProfile(ctx context.Context, srv store.ServerRecord, prof
 		return easytier.RunnerStatus{}, err
 	}
 
-	localHost, _ := os.Hostname()
-	if localHost == "" {
-		localHost = "device"
-	}
-	hostname := fmt.Sprintf("%s-%s", srv.Username, sanitizeNodeLabel(localHost))
+	hostname := a.localDeviceHostname(srv.Username)
 
 	proxyCIDRs := []string{}
 	if prof.AllowMemberSubnetProxy {
@@ -301,6 +338,11 @@ func (a *App) startWithProfile(ctx context.Context, srv store.ServerRecord, prof
 				proxyCIDRs = append(proxyCIDRs, c)
 			}
 		}
+	}
+
+	var activeForwards []easytier.PortForward
+	if srv.AutoRestoreForwardsEnabled() {
+		activeForwards = srv.LocalPortForwards
 	}
 
 	cliCfg := easytier.ClientConfig{
@@ -313,7 +355,7 @@ func (a *App) startWithProfile(ctx context.Context, srv store.ServerRecord, prof
 		DHCPCIDR:        prof.NetworkCIDR,
 		Peers:           prof.Peers,
 		ProxyCIDRs:      proxyCIDRs,
-		PortForwards:    srv.LocalPortForwards,
+		PortForwards:    activeForwards,
 		NoTun:           srv.LocalNoTun,
 		Socks5Proxy:     srv.LocalSocks5Proxy,
 		BypassHostTun:   srv.LocalBypassHostTun,
@@ -324,16 +366,62 @@ func (a *App) startWithProfile(ctx context.Context, srv store.ServerRecord, prof
 }
 
 func (a *App) LeaveMesh(serverID string) error {
+	_, _ = a.Store.UpdateServer(serverID, func(r *store.ServerRecord) error {
+		r.AutoJoin = false
+		return nil
+	})
 	return a.Manager.Stop(serverID)
 }
 
+func (a *App) ListLeases(ctx context.Context, serverID string) (hub.LeaseListResult, error) {
+	_, hc, err := a.hubClientFor(serverID)
+	if err != nil {
+		return hub.LeaseListResult{}, err
+	}
+	return hc.ListLeases(ctx)
+}
+
+func (a *App) UpdateLease(ctx context.Context, serverID, deviceID, ipv4 string, host *int) (hub.DeviceLease, bool, error) {
+	_, hc, err := a.hubClientFor(serverID)
+	if err != nil {
+		return hub.DeviceLease{}, false, err
+	}
+	lease, err := hc.UpdateLease(ctx, deviceID, ipv4, host)
+	if err != nil {
+		return hub.DeviceLease{}, false, err
+	}
+	reloaded := false
+	isLocal := lease.DeviceID == a.Store.DeviceID() || strings.HasSuffix(lease.DeviceKey, ":"+a.Store.DeviceID())
+	if isLocal {
+		_, _ = a.Store.UpdateServer(serverID, func(r *store.ServerRecord) error {
+			r.AssignedIPv4 = lease.IPv4
+			return nil
+		})
+		if st := a.Manager.Status(serverID); st.Running {
+			if _, _, jErr := a.JoinMesh(ctx, serverID); jErr == nil {
+				reloaded = true
+			}
+		}
+	}
+	return lease, reloaded, nil
+}
+
+func (a *App) DeleteLease(ctx context.Context, serverID, deviceID string) error {
+	_, hc, err := a.hubClientFor(serverID)
+	if err != nil {
+		return err
+	}
+	return hc.DeleteLease(ctx, deviceID)
+}
+
 type LocalMeshPrefs struct {
-	LocalNoTun         *bool                  `json:"localNoTun,omitempty"`
-	LocalSocks5Proxy   *string                `json:"localSocks5Proxy,omitempty"`
-	LocalBypassHostTun *bool                  `json:"localBypassHostTun,omitempty"`
-	LocalProxyCIDRs    []string               `json:"localProxyCidrs,omitempty"`
-	LocalPortForwards  []easytier.PortForward `json:"localPortForwards,omitempty"`
-	AutoJoin           *bool                  `json:"autoJoin,omitempty"`
+	LocalNoTun               *bool                  `json:"localNoTun,omitempty"`
+	LocalSocks5Proxy         *string                `json:"localSocks5Proxy,omitempty"`
+	LocalBypassHostTun       *bool                  `json:"localBypassHostTun,omitempty"`
+	LocalAutoRestoreForwards *bool                  `json:"localAutoRestoreForwards,omitempty"`
+	LocalProxyCIDRs          []string               `json:"localProxyCidrs,omitempty"`
+	LocalPortForwards        []easytier.PortForward `json:"localPortForwards,omitempty"`
+	AutoJoin                 *bool                  `json:"autoJoin,omitempty"`
 }
 
 func (a *App) UpdateLocalMeshPrefs(serverID string, prefs LocalMeshPrefs) (store.PublicServer, error) {
@@ -361,6 +449,10 @@ func (a *App) UpdateLocalMeshPrefs(serverID string, prefs LocalMeshPrefs) (store
 		}
 		if prefs.LocalBypassHostTun != nil {
 			r.LocalBypassHostTun = *prefs.LocalBypassHostTun
+		}
+		if prefs.LocalAutoRestoreForwards != nil {
+			v := *prefs.LocalAutoRestoreForwards
+			r.LocalAutoRestoreForwards = &v
 		}
 		if prefs.LocalProxyCIDRs != nil {
 			r.LocalProxyCIDRs = prefs.LocalProxyCIDRs

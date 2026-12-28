@@ -19,20 +19,21 @@ const HubVersion = "1.0.0"
 // MeshProfile is returned to authenticated accounts so they can join the shared
 // EasyTier virtual intranet automatically after logging in.
 type MeshProfile struct {
-	PublicHost             string   `json:"publicHost"`
-	NetworkName            string   `json:"networkName"`
-	NetworkSecret          string   `json:"networkSecret"`
-	ConfigRevision         int64    `json:"configRevision"`
-	NetworkCIDR            string   `json:"networkCidr"`
-	ServerIPv4             string   `json:"serverIpv4"`
-	Peers                  []string `json:"peers"`
-	AssignedIPv4           string   `json:"assignedIpv4,omitempty"`
-	AllowedProxyCIDRs      []string `json:"allowedProxyCidrs,omitempty"`
-	AllowMemberSubnetProxy bool     `json:"allowMemberSubnetProxy"`
-	DefaultClientNoTun     bool     `json:"defaultClientNoTun"`
-	EnableKCPProxy         bool     `json:"enableKcpProxy"`
-	EnableQUICProxy        bool     `json:"enableQuicProxy"`
-	EasyTierVersion        string   `json:"easyTierVersion"`
+	PublicHost             string       `json:"publicHost"`
+	NetworkName            string       `json:"networkName"`
+	NetworkSecret          string       `json:"networkSecret"`
+	ConfigRevision         int64        `json:"configRevision"`
+	NetworkCIDR            string       `json:"networkCidr"`
+	ServerIPv4             string       `json:"serverIpv4"`
+	Peers                  []string     `json:"peers"`
+	AssignedIPv4           string       `json:"assignedIpv4,omitempty"`
+	Lease                  *DeviceLease `json:"lease,omitempty"`
+	AllowedProxyCIDRs      []string     `json:"allowedProxyCidrs,omitempty"`
+	AllowMemberSubnetProxy bool         `json:"allowMemberSubnetProxy"`
+	DefaultClientNoTun     bool         `json:"defaultClientNoTun"`
+	EnableKCPProxy         bool         `json:"enableKcpProxy"`
+	EnableQUICProxy        bool         `json:"enableQuicProxy"`
+	EasyTierVersion        string       `json:"easyTierVersion"`
 }
 
 type HealthInfo struct {
@@ -144,6 +145,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /hub/api/v1/me/password", s.withAuth(false, s.handleChangePassword))
 	s.mux.HandleFunc("GET /hub/api/v1/mesh/profile", s.withAuth(false, s.handleMeshProfile))
 	s.mux.HandleFunc("GET /hub/api/v1/mesh/topology", s.withAuth(false, s.handleMeshTopology))
+	s.mux.HandleFunc("GET /hub/api/v1/mesh/leases", s.withAuth(false, s.handleListLeases))
+	s.mux.HandleFunc("PUT /hub/api/v1/mesh/leases/{deviceId}", s.withAuth(false, s.handleUpdateLease))
+	s.mux.HandleFunc("DELETE /hub/api/v1/mesh/leases/{deviceId}", s.withAuth(false, s.handleDeleteLease))
 
 	// Admin-only routes (server configuration + member management; NO uninstall route, NO admin creation route!)
 	s.mux.HandleFunc("GET /hub/api/v1/admin/mesh/config", s.withAuth(true, s.handleAdminGetMeshConfig))
@@ -257,7 +261,112 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request, ac
 }
 
 func (s *Server) handleMeshProfile(w http.ResponseWriter, r *http.Request, ac authCtx) {
-	writeOK(w, s.meshProfileFor(ac.user))
+	prof := s.meshProfileFor(ac.user)
+	deviceID := strings.TrimSpace(r.URL.Query().Get("device_id"))
+	if deviceID == "" {
+		deviceID = strings.TrimSpace(r.URL.Query().Get("deviceId"))
+	}
+	hostname := strings.TrimSpace(r.URL.Query().Get("hostname"))
+	if deviceID != "" {
+		cfg := s.configSnapshot()
+		lease, err := s.store.EnsureLease(ac.user, deviceID, hostname, cfg.NetworkCIDR, cfg.ServerIPv4)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		prof.AssignedIPv4 = lease.IPv4
+		prof.Lease = &lease
+	}
+	writeOK(w, prof)
+}
+
+func markOnlineLeases(leases []DeviceLease, topo easytier.MeshTopology) []DeviceLease {
+	onlineIPs := make(map[string]bool, len(topo.Peers))
+	for _, p := range topo.Peers {
+		ip := strings.TrimSpace(p.IPv4)
+		if idx := strings.IndexByte(ip, '/'); idx > 0 {
+			ip = ip[:idx]
+		}
+		if ip != "" {
+			onlineIPs[ip] = true
+		}
+	}
+	out := make([]DeviceLease, len(leases))
+	for i, l := range leases {
+		ip := l.IPv4
+		if idx := strings.IndexByte(ip, '/'); idx > 0 {
+			ip = ip[:idx]
+		}
+		l.Online = onlineIPs[ip]
+		out[i] = l
+	}
+	return out
+}
+
+func (s *Server) handleListLeases(w http.ResponseWriter, r *http.Request, ac authCtx) {
+	leases, err := s.store.ListLeases(ac.user)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	topo := s.ops.InspectTopology(r.Context())
+	cfg := s.configSnapshot()
+	writeOK(w, map[string]any{
+		"leases":      markOnlineLeases(leases, topo),
+		"networkCidr": cfg.NetworkCIDR,
+		"serverIpv4":  cfg.ServerIPv4,
+	})
+}
+
+func (s *Server) handleUpdateLease(w http.ResponseWriter, r *http.Request, ac authCtx) {
+	deviceID := strings.TrimSpace(r.PathValue("deviceId"))
+	var req struct {
+		IPv4 string `json:"ipv4,omitempty"`
+		Host *int   `json:"host,omitempty"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	cfg := s.configSnapshot()
+	targetIP := strings.TrimSpace(req.IPv4)
+	if targetIP == "" && req.Host != nil {
+		built, err := BuildLeaseIPFromHost(*req.Host, cfg.NetworkCIDR)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		targetIP = built
+	}
+	lease, err := s.store.UpdateLeaseIP(ac.user, deviceID, targetIP, cfg.NetworkCIDR, cfg.ServerIPv4)
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, ErrForbidden) {
+			status = http.StatusForbidden
+		} else if errors.Is(err, ErrLeaseNotFound) {
+			status = http.StatusNotFound
+		} else if errors.Is(err, ErrIPConflict) {
+			status = http.StatusConflict
+		}
+		writeErr(w, status, err.Error())
+		return
+	}
+	writeOK(w, map[string]any{"lease": lease})
+}
+
+func (s *Server) handleDeleteLease(w http.ResponseWriter, r *http.Request, ac authCtx) {
+	deviceID := strings.TrimSpace(r.PathValue("deviceId"))
+	if err := s.store.DeleteLease(ac.user, deviceID); err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, ErrForbidden) {
+			status = http.StatusForbidden
+		} else if errors.Is(err, ErrLeaseNotFound) {
+			status = http.StatusNotFound
+		}
+		writeErr(w, status, err.Error())
+		return
+	}
+	writeOK(w, map[string]any{"deleted": true, "deviceId": deviceID})
 }
 
 func (s *Server) handleMeshTopology(w http.ResponseWriter, r *http.Request, ac authCtx) {
@@ -265,6 +374,7 @@ func (s *Server) handleMeshTopology(w http.ResponseWriter, r *http.Request, ac a
 	topo := s.ops.InspectTopology(r.Context())
 	cfg := s.configSnapshot()
 	users, _ := s.store.ListUsers()
+	leases, _ := s.store.ListLeases(ac.user)
 	memberSummary := make([]map[string]any, 0, len(users))
 	for _, u := range users {
 		if u.Disabled && ac.user.Role != RoleAdmin {
@@ -285,6 +395,7 @@ func (s *Server) handleMeshTopology(w http.ResponseWriter, r *http.Request, ac a
 		"configRevision": cfg.ConfigRevision,
 		"topology":       topo,
 		"members":        memberSummary,
+		"leases":         markOnlineLeases(leases, topo),
 	})
 }
 
