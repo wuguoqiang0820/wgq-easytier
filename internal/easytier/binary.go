@@ -1,18 +1,13 @@
 package easytier
 
 import (
-	"archive/zip"
-	"bytes"
 	"context"
 	"fmt"
-	"io"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
-	"time"
 )
 
 type BinaryPair struct {
@@ -21,55 +16,102 @@ type BinaryPair struct {
 	Version  string `json:"version"`
 }
 
-// ReleaseAssetName returns the official EasyTier GitHub release zip filename for goos/goarch.
-func ReleaseAssetName(version, goos, goarch string) (string, error) {
+// BundledDirCandidates returns ordered candidate directories where plugin-bundled
+// EasyTier & etdeck binaries are stored (layout: <dir>/<goos>-<goarch>/{easytier-core,easytier-cli,etdeck}).
+func BundledDirCandidates() []string {
+	var dirs []string
+	seen := map[string]struct{}{}
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		clean := filepath.Clean(p)
+		if _, ok := seen[clean]; ok {
+			return
+		}
+		seen[clean] = struct{}{}
+		dirs = append(dirs, clean)
+	}
+
+	add(os.Getenv("ETDECK_BUNDLE_DIR"))
+	if exe, err := os.Executable(); err == nil {
+		exeDir := filepath.Dir(exe)
+		add(filepath.Join(exeDir, "bundled"))
+		add(filepath.Join(exeDir, "..", "bin", "bundled"))
+	}
+	add(filepath.Join("bin", "bundled"))
+	return dirs
+}
+
+// FindBundledBinaries locates easytier-core (and optional easytier-cli) bundled inside the plugin
+// for the requested target goos/goarch. Never performs network downloads.
+func FindBundledBinaries(goos, goarch, version string) (BinaryPair, bool) {
 	v := strings.TrimPrefix(strings.TrimSpace(version), "v")
 	if v == "" {
 		v = DefaultVersion
 	}
-	var osPart, archPart string
-	switch goos {
-	case "linux":
-		osPart = "linux"
-	case "windows":
-		osPart = "windows"
-	case "darwin":
-		osPart = "macos"
-	default:
-		return "", fmt.Errorf("暂不支持自动下载的操作系统: %s", goos)
+	ext := ""
+	if goos == "windows" {
+		ext = ".exe"
 	}
-	switch goarch {
-	case "amd64", "x86_64":
-		archPart = "x86_64"
-	case "arm64", "aarch64":
-		archPart = "aarch64"
-	case "arm", "armv7", "armv7l":
-		archPart = "armv7"
-	default:
-		return "", fmt.Errorf("暂不支持自动下载的 CPU 架构: %s", goarch)
+	targetSubdir := fmt.Sprintf("%s-%s", goos, goarch)
+	for _, root := range BundledDirCandidates() {
+		dir := filepath.Join(root, targetSubdir)
+		core := filepath.Join(dir, "easytier-core"+ext)
+		if st, err := os.Stat(core); err == nil && !st.IsDir() {
+			cli := filepath.Join(dir, "easytier-cli"+ext)
+			if st2, err2 := os.Stat(cli); err2 != nil || st2.IsDir() {
+				cli = ""
+			}
+			return BinaryPair{CorePath: core, CLIPath: cli, Version: v}, true
+		}
 	}
-	return fmt.Sprintf("easytier-%s-%s-v%s.zip", osPart, archPart, v), nil
+	return BinaryPair{}, false
 }
 
-// FindLocalBinaries checks explicit env overrides, local cache, ./bin, and PATH.
+// FindBundledHubBinary locates the plugin-bundled etdeck binary for the target goos/goarch.
+func FindBundledHubBinary(goos, goarch string) (string, bool) {
+	ext := ""
+	if goos == "windows" {
+		ext = ".exe"
+	}
+	targetSubdir := fmt.Sprintf("%s-%s", goos, goarch)
+	for _, root := range BundledDirCandidates() {
+		cand := filepath.Join(root, targetSubdir, "etdeck"+ext)
+		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+			return cand, true
+		}
+	}
+	return "", false
+}
+
+// FindLocalBinaries checks explicit env overrides, plugin-bundled binaries, local cache, ./bin, and PATH.
 func FindLocalBinaries(cacheDir, version string) (BinaryPair, bool) {
 	ext := ""
 	if runtime.GOOS == "windows" {
 		ext = ".exe"
 	}
+	v := strings.TrimPrefix(strings.TrimSpace(version), "v")
+	if v == "" {
+		v = DefaultVersion
+	}
+
 	if envCore := strings.TrimSpace(os.Getenv("ETDECK_EASYTIER_CORE")); envCore != "" {
 		if st, err := os.Stat(envCore); err == nil && !st.IsDir() {
 			cli := strings.TrimSpace(os.Getenv("ETDECK_EASYTIER_CLI"))
 			if cli == "" {
 				cli = filepath.Join(filepath.Dir(envCore), "easytier-cli"+ext)
+				if st2, err2 := os.Stat(cli); err2 != nil || st2.IsDir() {
+					cli = ""
+				}
 			}
-			return BinaryPair{CorePath: envCore, CLIPath: cli, Version: version}, true
+			return BinaryPair{CorePath: envCore, CLIPath: cli, Version: v}, true
 		}
 	}
 
-	v := strings.TrimPrefix(strings.TrimSpace(version), "v")
-	if v == "" {
-		v = DefaultVersion
+	if pair, ok := FindBundledBinaries(runtime.GOOS, runtime.GOARCH, v); ok {
+		return pair, true
 	}
 
 	candidates := []string{}
@@ -87,7 +129,7 @@ func FindLocalBinaries(cacheDir, version string) (BinaryPair, bool) {
 		core := filepath.Join(dir, "easytier-core"+ext)
 		if st, err := os.Stat(core); err == nil && !st.IsDir() {
 			cli := filepath.Join(dir, "easytier-cli"+ext)
-			if _, err := os.Stat(cli); err != nil {
+			if st2, err2 := os.Stat(cli); err2 != nil || st2.IsDir() {
 				cli = ""
 			}
 			return BinaryPair{CorePath: core, CLIPath: cli, Version: v}, true
@@ -101,7 +143,7 @@ func FindLocalBinaries(cacheDir, version string) (BinaryPair, bool) {
 	return BinaryPair{}, false
 }
 
-// EnsureLocalBinaries returns local binaries or downloads official release into cacheDir.
+// EnsureLocalBinaries resolves local/bundled binaries without performing runtime downloads.
 func EnsureLocalBinaries(ctx context.Context, cacheDir, version, mirrorURL string) (BinaryPair, error) {
 	if pair, ok := FindLocalBinaries(cacheDir, version); ok {
 		return pair, nil
@@ -109,9 +151,9 @@ func EnsureLocalBinaries(ctx context.Context, cacheDir, version, mirrorURL strin
 	return EnsureTargetBinaries(ctx, cacheDir, version, runtime.GOOS, runtime.GOARCH, mirrorURL)
 }
 
-// EnsureTargetBinaries ensures easytier-core and easytier-cli exist locally for target goos/goarch
-// (used both for local client execution and for SFTP pushing to remote Linux servers).
-func EnsureTargetBinaries(ctx context.Context, cacheDir, version, goos, goarch, mirrorURL string) (BinaryPair, error) {
+// EnsureTargetBinaries resolves easytier-core and easytier-cli for target goos/goarch
+// strictly from plugin-bundled assets (or existing local cache), without downloading at runtime.
+func EnsureTargetBinaries(_ context.Context, cacheDir, version, goos, goarch, _ string) (BinaryPair, error) {
 	v := strings.TrimPrefix(strings.TrimSpace(version), "v")
 	if v == "" {
 		v = DefaultVersion
@@ -120,104 +162,36 @@ func EnsureTargetBinaries(ctx context.Context, cacheDir, version, goos, goarch, 
 	if goos == "windows" {
 		ext = ".exe"
 	}
-	targetDir := filepath.Join(cacheDir, "easytier", fmt.Sprintf("v%s-%s-%s", v, goos, goarch))
-	corePath := filepath.Join(targetDir, "easytier-core"+ext)
-	cliPath := filepath.Join(targetDir, "easytier-cli"+ext)
 
-	if st1, err1 := os.Stat(corePath); err1 == nil && !st1.IsDir() {
-		if st2, err2 := os.Stat(cliPath); err2 == nil && !st2.IsDir() {
+	// 1. Primary: plugin-bundled offline binaries
+	if pair, ok := FindBundledBinaries(goos, goarch, v); ok {
+		return pair, nil
+	}
+
+	// 2. Secondary: pre-existing local cache directory (never downloads)
+	if cacheDir != "" {
+		targetDir := filepath.Join(cacheDir, "easytier", fmt.Sprintf("v%s-%s-%s", v, goos, goarch))
+		corePath := filepath.Join(targetDir, "easytier-core"+ext)
+		if st1, err1 := os.Stat(corePath); err1 == nil && !st1.IsDir() {
+			cliPath := filepath.Join(targetDir, "easytier-cli"+ext)
+			if st2, err2 := os.Stat(cliPath); err2 != nil || st2.IsDir() {
+				cliPath = ""
+			}
 			return BinaryPair{CorePath: corePath, CLIPath: cliPath, Version: v}, nil
 		}
 	}
 
-	asset, err := ReleaseAssetName(v, goos, goarch)
-	if err != nil {
-		return BinaryPair{}, err
-	}
-
-	rawURL := fmt.Sprintf("https://github.com/EasyTier/EasyTier/releases/download/v%s/%s", v, asset)
-	dlURL := rawURL
-	if m := strings.TrimRight(strings.TrimSpace(mirrorURL), "/"); m != "" {
-		if strings.Contains(m, "{url}") {
-			dlURL = strings.ReplaceAll(m, "{url}", rawURL)
-		} else {
-			dlURL = m + "/" + rawURL
+	// 3. Fallback when target matches local host
+	if goos == runtime.GOOS && goarch == runtime.GOARCH {
+		if pair, ok := FindLocalBinaries(cacheDir, v); ok {
+			return pair, nil
 		}
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
-	if err != nil {
-		return BinaryPair{}, err
+	searched := BundledDirCandidates()
+	expected := filepath.Join("bin", "bundled", fmt.Sprintf("%s-%s", goos, goarch), "easytier-core"+ext)
+	if len(searched) > 0 {
+		expected = filepath.Join(searched[0], fmt.Sprintf("%s-%s", goos, goarch), "easytier-core"+ext)
 	}
-	req.Header.Set("User-Agent", "wgq-easytier-etdeck/0.1")
-	client := &http.Client{Timeout: 3 * time.Minute}
-	resp, err := client.Do(req)
-	if err != nil {
-		return BinaryPair{}, fmt.Errorf("下载 EasyTier 发布包失败 (%s): %w", dlURL, err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return BinaryPair{}, fmt.Errorf("下载 EasyTier 发布包失败 (%s): HTTP %d", dlURL, resp.StatusCode)
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 128<<20))
-	if err != nil {
-		return BinaryPair{}, fmt.Errorf("读取 EasyTier 发布包失败: %w", err)
-	}
-
-	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
-	if err != nil {
-		return BinaryPair{}, fmt.Errorf("解压 EasyTier 发布包失败: %w", err)
-	}
-	if err := os.MkdirAll(targetDir, 0o755); err != nil {
-		return BinaryPair{}, err
-	}
-
-	var gotCore, gotCLI bool
-	for _, f := range zr.File {
-		base := filepath.Base(f.Name)
-		var dst string
-		switch base {
-		case "easytier-core" + ext:
-			dst = corePath
-			gotCore = true
-		case "easytier-cli" + ext:
-			dst = cliPath
-			gotCLI = true
-		default:
-			continue
-		}
-		rc, err := f.Open()
-		if err != nil {
-			return BinaryPair{}, err
-		}
-		tmp := dst + ".tmp"
-		out, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
-		if err != nil {
-			rc.Close()
-			return BinaryPair{}, err
-		}
-		_, copyErr := io.Copy(out, rc)
-		closeErr := out.Close()
-		rc.Close()
-		if copyErr != nil {
-			_ = os.Remove(tmp)
-			return BinaryPair{}, copyErr
-		}
-		if closeErr != nil {
-			_ = os.Remove(tmp)
-			return BinaryPair{}, closeErr
-		}
-		if err := os.Rename(tmp, dst); err != nil {
-			_ = os.Remove(tmp)
-			return BinaryPair{}, err
-		}
-	}
-
-	if !gotCore {
-		return BinaryPair{}, fmt.Errorf("发布包 %s 中未找到 easytier-core", asset)
-	}
-	if !gotCLI {
-		cliPath = ""
-	}
-	return BinaryPair{CorePath: corePath, CLIPath: cliPath, Version: v}, nil
+	return BinaryPair{}, fmt.Errorf("插件中未内置适用于 %s/%s 的 EasyTier 二进制（未找到 %s）；请运行 ./scripts/build-all.sh 打包内置二进制或设置 ETDECK_BUNDLE_DIR", goos, goarch, expected)
 }

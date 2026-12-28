@@ -636,7 +636,7 @@ window.__ModuleLoader__.load({
       const doDeploy = async (e) => {
         e.preventDefault();
         setBusy('deploy');
-        setOutput('正在通过 SSH 部署 easytier-server + easytier-hub（自动下载并推送二进制），请稍候...');
+        setOutput('正在通过 SSH 部署 easytier-server + easytier-hub（直接推送插件内置二进制，无需下载），请稍候...');
         try {
           const res = await apiFetch(`${API}/deploy/server`, { method: 'POST', body: payload() });
           const logLines = (res.deploy?.logs || []).join('\n');
@@ -670,7 +670,7 @@ window.__ModuleLoader__.load({
           h('div', { className: 'et-card-head' },
             h('div', null,
               h('div', { className: 'et-strong' }, 'SSH 远程部署 EasyTier 服务端 + 独立控制面 Hub'),
-              h('div', { className: 'et-xs et-muted' }, '自动部署 easytier-server.service（TCP/UDP/WS 打洞中继）与 easytier-hub.service（独立账号 HTTPS 控制面），并支持顺带经 SSH 注册首个管理员。'),
+              h('div', { className: 'et-xs et-muted' }, '直接推送插件内置的 easytier-core / easytier-cli / etdeck（无需联网下载），自动部署 easytier-server.service 与 easytier-hub.service，并支持顺带经 SSH 注册首个管理员。'),
             ),
           ),
           h('form', { className: 'et-stack', onSubmit: doDeploy },

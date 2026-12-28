@@ -4,7 +4,7 @@
 
 `wgq-easytier` 以官方开源 **EasyTier (`v2.7.2`, LGPL-3.0)** 源码（位于 `easytier/`）为基础进行二次开发与控制面封装，核心解决五个场景需求：
 
-1. **客户端通过 SSH 远程部署服务端**：自动探查目标 Linux 架构与端口占用，推送 `easytier-core` / `easytier-cli` 与伴生控制面 `etdeck-hub`，注册为 `systemd` 服务并放行防火墙端口。
+1. **客户端通过 SSH 远程部署服务端**：自动探查目标 Linux 架构与端口占用，直接推送插件内置的 `easytier-core` / `easytier-cli` 与伴生控制面 `etdeck-hub`（`bin/bundled/linux-{amd64,arm64}`，无需运行时下载），注册为 `systemd` 服务并放行防火墙端口。
 2. **完全独立账号体系（绝不复用 DSH 登录）**：远程 Hub 独立管理用户库（bcrypt 密码哈希 + AES-256-GCM 静态加密 + Bearer 会话 + 自签 TLS TOFU 指纹校验）；DSH 插件代理层主动剥离 `Cookie` 与 `Authorization` 头，物理隔离 DSH 登录态。
 3. **管理员账号仅限 SSH 注册**：
    - Hub HTTPS API 不提供任何公开注册路由；

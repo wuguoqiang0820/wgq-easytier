@@ -24,7 +24,7 @@
     "cordis.patch.yml",
     "dsh",
     "locale",
-    "bin/etdeck",
+    "bin",
     "README.md"
   ],
   "dsh": {

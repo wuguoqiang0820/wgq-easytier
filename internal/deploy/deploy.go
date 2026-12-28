@@ -290,14 +290,14 @@ func DeployRemote(ctx context.Context, st *store.Store, req DeployRequest, logFn
 		mirror = settings.MirrorURL
 	}
 
-	emit(fmt.Sprintf("目标机架构: linux/%s，正在准备 EasyTier v%s 与 etdeck 二进制...", scan.Arch, etVer))
+	emit(fmt.Sprintf("目标机架构: linux/%s，正在加载插件内置的 EasyTier v%s 与 etdeck 二进制...", scan.Arch, etVer))
 	etBins, err := easytier.EnsureTargetBinaries(ctx, cacheDir, etVer, "linux", scan.Arch, mirror)
 	if err != nil {
-		return nil, fmt.Errorf("准备远端 EasyTier 二进制失败: %w", err)
+		return nil, fmt.Errorf("加载插件内置 EasyTier 二进制失败: %w", err)
 	}
 	hubBinPath, cleanupHubBin, err := resolveRemoteHubBinary(ctx, scan.Arch)
 	if err != nil {
-		return nil, fmt.Errorf("准备远端 etdeck 控制面二进制失败: %w", err)
+		return nil, fmt.Errorf("加载插件内置 etdeck 控制面二进制失败: %w", err)
 	}
 	defer cleanupHubBin()
 
@@ -307,7 +307,7 @@ func DeployRemote(ctx context.Context, st *store.Store, req DeployRequest, logFn
 		_, _ = sshc.RunSudo(ctx, "systemctl stop easytier-hub easytier-server 2>/dev/null || true", req.SudoPassword)
 	}
 
-	emit("上传 easytier-core / easytier-cli / etdeck 到目标服务器...")
+	emit("推送插件内置二进制 easytier-core / easytier-cli / etdeck 到目标服务器...")
 	if err := sshc.UploadFile(ctx, etBins.CorePath, filepath.Join(binDir, "easytier-core"), 0o755, req.SudoPassword); err != nil {
 		return nil, fmt.Errorf("上传 easytier-core 失败: %w", err)
 	}
@@ -491,6 +491,9 @@ func resolveRemoteHubBinary(ctx context.Context, targetArch string) (string, fun
 			return p, noop, nil
 		}
 	}
+	if p, ok := easytier.FindBundledHubBinary("linux", targetArch); ok {
+		return p, noop, nil
+	}
 	if exe, err := os.Executable(); err == nil {
 		if runtime.GOOS == "linux" && runtime.GOARCH == targetArch {
 			return exe, noop, nil
@@ -517,7 +520,7 @@ func resolveRemoteHubBinary(ctx context.Context, targetArch string) (string, fun
 			}
 		}
 	}
-	return "", noop, fmt.Errorf("未找到适用于 linux/%s 的 etdeck 二进制，请先运行 ./scripts/build-all.sh 或设置 %s", targetArch, envKey)
+	return "", noop, fmt.Errorf("插件中未内置适用于 linux/%s 的 etdeck 二进制，请先运行 ./scripts/build-all.sh 或设置 %s", targetArch, envKey)
 }
 
 func normalizeArch(m string) string {

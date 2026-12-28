@@ -83,7 +83,7 @@ test('EtdeckBridge returns /meta and strictly strips DSH auth headers when proxy
   try {
     const bridge = new EtdeckBridge(null, { targetUrl: upstream.url });
 
-    // 1. /meta reports ready + authIsolation
+    // 1. /meta reports ready + authIsolation + bundled targets
     const metaRes = await invokeHandler((req, res) => bridge.handleHttp(req, res), {
       url: `${API_PREFIX}/meta`,
     });
@@ -91,6 +91,8 @@ test('EtdeckBridge returns /meta and strictly strips DSH auth headers when proxy
     assert.equal(metaRes.body.ok, true);
     assert.equal(metaRes.body.data.ready, true);
     assert.equal(metaRes.body.data.authIsolation, 'independent-only');
+    assert.ok(metaRes.body.data.bundledDir.endsWith(path.join('bin', 'bundled')));
+    assert.ok(Array.isArray(metaRes.body.data.bundledTargets));
 
     // 2. Proxy strips DSH Cookie, Authorization, X-DSH-User, X-DSH-Token
     const proxyRes = await invokeHandler((req, res) => bridge.handleHttp(req, res), {

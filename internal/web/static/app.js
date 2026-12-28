@@ -345,7 +345,7 @@ $('#btn-ssh-scan').addEventListener('click', async () => {
 
 $('#deploy-form').addEventListener('submit', async (e) => {
   e.preventDefault();
-  $('#deploy-output').textContent = '正在执行 SSH 远程部署...';
+  $('#deploy-output').textContent = '正在通过 SSH 部署 easytier-server + easytier-hub（直接推送插件内置二进制，无需下载），请稍候...';
   try {
     const res = await api('/api/v1/deploy/server', { method: 'POST', body: JSON.stringify(readDeployPayload()) });
     $('#deploy-output').textContent = (res.deploy?.logs || []).join('\n') + '\n\n' + JSON.stringify(res.deploy, null, 2);

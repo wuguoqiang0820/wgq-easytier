@@ -85,6 +85,34 @@ export function resolveTargetUrl(overrideUrl) {
   };
 }
 
+export function resolveBundledDir(rootDir = PLUGIN_ROOT) {
+  if (process.env.ETDECK_BUNDLE_DIR && fs.existsSync(process.env.ETDECK_BUNDLE_DIR)) {
+    return process.env.ETDECK_BUNDLE_DIR;
+  }
+  return path.join(rootDir, 'bin', 'bundled');
+}
+
+export function listBundledTargets(bundledDir) {
+  const targets = [];
+  if (!bundledDir || !fs.existsSync(bundledDir)) return targets;
+  try {
+    for (const entry of fs.readdirSync(bundledDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const parts = entry.name.split('-');
+      if (parts.length !== 2) continue;
+      const [goos, goarch] = parts;
+      const ext = goos === 'windows' ? '.exe' : '';
+      const dir = path.join(bundledDir, entry.name);
+      const hasCore = fs.existsSync(path.join(dir, `easytier-core${ext}`));
+      const hasHub = fs.existsSync(path.join(dir, `etdeck${ext}`));
+      if (hasCore && hasHub) {
+        targets.push(`${goos}/${goarch}`);
+      }
+    }
+  } catch {}
+  return targets.sort();
+}
+
 export function resolveEtdeckBinary(rootDir = PLUGIN_ROOT) {
   if (process.env.ETDECK_BIN && fs.existsSync(process.env.ETDECK_BIN)) {
     return process.env.ETDECK_BIN;
@@ -122,6 +150,10 @@ export class EtdeckBridge {
 
   _binary() {
     return this.binaryOverride || resolveEtdeckBinary(this.pluginRoot);
+  }
+
+  _bundledDir() {
+    return resolveBundledDir(this.pluginRoot);
   }
 
   _transport(t) {
@@ -191,6 +223,8 @@ export class EtdeckBridge {
   async getMeta() {
     const t = this._target();
     const bin = this._binary();
+    const bundledDir = this._bundledDir();
+    const bundledTargets = listBundledTargets(bundledDir);
     const binaryExists = fs.existsSync(bin);
     const [health, systemd] = await Promise.all([this._probeHealth(), this._systemdStatus()]);
     const ready = Boolean(health);
@@ -202,6 +236,8 @@ export class EtdeckBridge {
       isLoopback: isLoopbackHost(t.hostname),
       binary: bin,
       binaryExists,
+      bundledDir,
+      bundledTargets,
       dataDir: this.dataDir,
       authIsolation: 'independent-only',
       systemd,
@@ -242,7 +278,7 @@ export class EtdeckBridge {
     try {
       const child = spawn(bin, ['serve', '--addr', formatHostPort(t.hostname, t.port), '--home', this.dataDir], {
         cwd: this.pluginRoot,
-        env: { ...process.env, ETDECK_HOME: this.dataDir },
+        env: { ...process.env, ETDECK_HOME: this.dataDir, ETDECK_BUNDLE_DIR: this._bundledDir() },
         detached: true,
         stdio: ['ignore', logFd, logFd],
         windowsHide: true,
@@ -281,6 +317,7 @@ export class EtdeckBridge {
       'Type=simple',
       `WorkingDirectory=${quoteSystemdArg(this.pluginRoot)}`,
       `Environment=${quoteSystemdArg(`ETDECK_HOME=${this.dataDir}`)}`,
+      `Environment=${quoteSystemdArg(`ETDECK_BUNDLE_DIR=${this._bundledDir()}`)}`,
       `ExecStart=${quoteSystemdArg(bin)} serve --addr ${quoteSystemdArg(formatHostPort(t.hostname, t.port))} --home ${quoteSystemdArg(this.dataDir)}`,
       'Restart=on-failure',
       'RestartSec=3s',

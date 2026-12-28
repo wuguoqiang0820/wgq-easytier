@@ -4,7 +4,7 @@
 
 ## 核心特性
 
-- **客户端 SSH 一键部署远程服务端**：只读环境探查 → 自动匹配 `linux/amd64` 或 `linux/arm64` → SFTP 推送 `easytier-core`、`easytier-cli` 与 `etdeck` → 生成 `easytier-server.toml`（默认锁定中转白名单防白嫖）与 `hub.json` → 注册 `easytier-server.service` 与 `easytier-hub.service` → 自动放行防火墙端口（TCP/UDP 11010、WS 11011、Hub HTTPS 18500）。支持密码与 `.pem` / OpenSSH / PKCS#8 私钥登录。
+- **客户端 SSH 一键部署远程服务端**：只读环境探查 → 自动匹配 `linux/amd64` 或 `linux/arm64` → 直接通过 SFTP 推送插件内置的 `easytier-core`、`easytier-cli` 与 `etdeck`（无需联网下载） → 生成 `easytier-server.toml`（默认锁定中转白名单防白嫖）与 `hub.json` → 注册 `easytier-server.service` 与 `easytier-hub.service` → 自动放行防火墙端口（TCP/UDP 11010、WS 11011、Hub HTTPS 18500）。支持密码与 `.pem` / OpenSSH / PKCS#8 私钥登录。
 - **完全独立账号登录（绝不复用 DSH 登录）**：远程 `etdeck-hub` 自带独立加密账号存储（bcrypt + AES-256-GCM）与自签 TLS TOFU 指纹校验。即使挂载在 DSH Web 插件中，也会强制剥离 DSH 鉴权头，彻底隔离账号体系。
 - **管理员账号仅限 SSH 注册**：远程 Hub HTTPS API **不开放**公开注册或管理员提权接口；注册 `admin` 管理员账号只能通过客户端发起 SSH 连接在远端本机完成注册。
 - **管理员配置服务器**：登录 `admin` 账号后可直接管理共享内网参数（网名、CIDR、网关 IP、监听端口、中转白名单、KCP/QUIC 加速）、在线编辑 `easytier-server.toml`、启停重启服务、查看远端日志、增删停用普通成员，并支持一键/自动轮换内网密钥。
@@ -18,7 +18,7 @@
 | `cmd/etdeck/` | 单二进制命令行入口（本地 Web 控制台、远程 Hub 服务、SSH 部署/注册、账号与内网 CLI） |
 | `internal/hub/` | 远程伴生控制面 `etdeck-hub`（HTTPS + TOFU TLS、加密账号库、SSH 独占管理员校验、配置与密钥轮换） |
 | `internal/deploy/` | SSH 只读探查、远程部署、SSH 独占管理员注册、SSH 卸载回收 |
-| `internal/easytier/` | EasyTier v2.7+ TOML 渲染与校验、官方 Release 下载缓存、`easytier-cli -o json` 拓扑解析、本地子进程托管 |
+| `internal/easytier/` | EasyTier v2.7+ TOML 渲染与校验、插件内置离线二进制加载（`bin/bundled/`）、`easytier-cli -o json` 拓扑解析、本地子进程托管 |
 | `internal/sshx/` | SSH/SFTP 客户端（支持密码、`.pem`/OpenSSH/PKCS#8 私钥、TOFU `known_hosts`、sudo 提权） |
 | `internal/app/` | 客户端业务编排与 30 秒后台配置/密钥自动热同步 |
 | `internal/web/` | 内置离线 Web 控制台（共享内网、SSH 远程部署、SSH 注册管理员、服务器与成员管理） |
@@ -27,12 +27,13 @@
 
 ## 快速开始
 
-### 1. 编译客户端与远程 Linux 控制面二进制
+### 1. 编译客户端与打包插件内置离线二进制（`linux/amd64` + `linux/arm64`）
 
 ```bash
 chmod +x ./scripts/build-all.sh
 ./scripts/build-all.sh ./dist
 ```
+该脚本会编译 `./bin/etdeck` 并自动将 `linux/amd64` 与 `linux/arm64` 的 `easytier-core`、`easytier-cli` 与 `etdeck` 打包至 `./bin/bundled/` 内置在插件中，运行时与 SSH 部署全程无需联网下载。
 
 ### 2. 启动本地 Web 控制台
 
