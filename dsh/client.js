@@ -1664,6 +1664,7 @@ window.__ModuleLoader__.load({
       const [tab, setTab] = useState('mesh');
       const [loginOpen, setLoginOpen] = useState(false);
       const [svcBusy, setSvcBusy] = useState(false);
+      const [mirrorInput, setMirrorInput] = useState('');
 
       useEffect(() => {
         refreshAll();
@@ -1673,8 +1674,32 @@ window.__ModuleLoader__.load({
         setSvcBusy(true);
         try {
           const endpoint = installSystemd ? `${BASE}/service/install-systemd` : `${BASE}/service/start`;
-          await apiFetch(endpoint, { method: 'POST' });
-          showToast(installSystemd ? '已安装并启动本机 systemd 常驻服务' : '本机独立 etdeck 服务已启动');
+          const res = await apiFetch(endpoint, { method: 'POST', body: { mirror: mirrorInput.trim() } });
+          const b = res?.bootstrap;
+          if (b) {
+            const how = b.method === 'build' ? '本地源码编译' : `Release ${b.version}`;
+            showToast(`内核安装完成 (${how}) 并已启动`);
+          } else {
+            showToast(installSystemd ? '已安装并启动本机 systemd 常驻服务' : '本机独立 etdeck 服务已启动');
+          }
+          await refreshAll();
+        } catch (err) {
+          showToast(err.message, 'err');
+        } finally {
+          setSvcBusy(false);
+        }
+      };
+
+      const bootstrapLocalService = async ({ mode = 'auto', installSystemd = false } = {}) => {
+        setSvcBusy(true);
+        try {
+          const res = await apiFetch(`${BASE}/service/bootstrap`, {
+            method: 'POST',
+            body: { mode, installSystemd, startAfter: true, mirror: mirrorInput.trim() },
+          });
+          const b = res?.bootstrap;
+          const how = b?.method === 'build' ? '本地 Go 编译' : `GitHub Release ${b?.version || ''}`.trim();
+          showToast(`etdeck 内核安装完成 (${how}) 并已启动`);
           await refreshAll();
         } catch (err) {
           showToast(err.message, 'err');
@@ -1730,9 +1755,24 @@ window.__ModuleLoader__.load({
 
         !ready ? h('div', { className: 'et-card' },
           h('div', { className: 'et-alert et-alert-warn' }, meta?.lastError || '本机独立 etdeck 后台服务尚未启动。该服务与 DSH 生命周期完全解耦，DSH 重启不会断开您的 EasyTier 内网。'),
+          meta && !meta.binaryExists ? h('div', { className: 'et-stack', style: { marginBottom: '10px' } },
+            h('div', { className: 'et-xs et-muted' }, `新机器首次使用将自动从 GitHub Release (${meta.releaseRepo || 'wuguoqiang0820/wgq-easytier'}) 下载 ${meta.expectedBundleAsset || meta.expectedAsset || 'etdeck'} 到 ${meta.managedBinaryPath || '~/.etdeck/bin/etdeck'}；若网络不可达且本机装有 Go，将自动回退本地源码编译。`),
+            h('input', {
+              className: 'et-input',
+              placeholder: '可选 GitHub 加速镜像（留空直连，如 https://gh-proxy.com/）',
+              value: mirrorInput,
+              onChange: (e) => setMirrorInput(e.target.value),
+            }),
+          ) : null,
           h('div', { className: 'et-actions' },
-            h('button', { type: 'button', className: 'et-btn et-btn-primary', disabled: svcBusy, onClick: () => startLocalService(false) }, svcBusy ? '启动中...' : '后台启动独立服务'),
-            meta?.systemd?.supported ? h('button', { type: 'button', className: 'et-btn', disabled: svcBusy, onClick: () => startLocalService(true) }, '安装为 systemd 常驻服务') : null,
+            meta && !meta.binaryExists ? [
+              h('button', { key: 'boot-start', type: 'button', className: 'et-btn et-btn-primary', disabled: svcBusy, onClick: () => bootstrapLocalService({ mode: 'auto', installSystemd: false }) }, svcBusy ? '正在安装并启动...' : '一键安装内核并后台启动'),
+              meta?.systemd?.supported ? h('button', { key: 'boot-sd', type: 'button', className: 'et-btn', disabled: svcBusy, onClick: () => bootstrapLocalService({ mode: 'auto', installSystemd: true }) }, '一键安装并设为 systemd 常驻') : null,
+              meta?.canLocalBuild ? h('button', { key: 'boot-go', type: 'button', className: 'et-btn', disabled: svcBusy, onClick: () => bootstrapLocalService({ mode: 'build', installSystemd: false }) }, '本地 Go 编译启动') : null,
+            ] : [
+              h('button', { key: 'svc-start', type: 'button', className: 'et-btn et-btn-primary', disabled: svcBusy, onClick: () => startLocalService(false) }, svcBusy ? '启动中...' : '后台启动独立服务'),
+              meta?.systemd?.supported ? h('button', { key: 'svc-sd', type: 'button', className: 'et-btn', disabled: svcBusy, onClick: () => startLocalService(true) }, '安装为 systemd 常驻服务') : null,
+            ],
             h('button', { type: 'button', className: 'et-btn et-btn-ghost', onClick: refreshAll }, '重新检测'),
           ),
         ) : h('div', { className: 'et-stack' },

@@ -38,7 +38,11 @@ func BundledDirCandidates() []string {
 	if exe, err := os.Executable(); err == nil {
 		exeDir := filepath.Dir(exe)
 		add(filepath.Join(exeDir, "bundled"))
+		add(filepath.Join(exeDir, "..", "bundled"))
 		add(filepath.Join(exeDir, "..", "bin", "bundled"))
+	}
+	if home := strings.TrimSpace(os.Getenv("ETDECK_HOME")); home != "" {
+		add(filepath.Join(home, "bundled"))
 	}
 	add(filepath.Join("bin", "bundled"))
 	return dirs

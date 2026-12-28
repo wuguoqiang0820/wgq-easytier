@@ -17,6 +17,17 @@ import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  DEFAULT_RELEASE_REPO,
+  bootstrapKernel,
+  canBuildFromSource,
+  expectedAssetName,
+  expectedBundleAssetName,
+  managedBinaryPath,
+  managedBundledDir,
+  mapGoArch,
+  mapGoOS,
+} from './bootstrap.js';
 
 const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 export const API_PREFIX = '/api/etdeck';
@@ -69,18 +80,6 @@ function parseAccountEndpoint(rawEndpoint) {
   }
 }
 
-function mapGoOS(p = process.platform) {
-  if (p === 'win32') return 'windows';
-  if (p === 'darwin') return 'darwin';
-  return 'linux';
-}
-
-function mapGoArch(a = process.arch) {
-  if (a === 'x64') return 'amd64';
-  if (a === 'arm64') return 'arm64';
-  return a;
-}
-
 function isLoopbackHost(hostname) {
   const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
   return h === '127.0.0.1' || h === 'localhost' || h === '::1';
@@ -131,11 +130,22 @@ export function resolveTargetUrl(overrideUrl) {
   };
 }
 
-export function resolveBundledDir(rootDir = PLUGIN_ROOT) {
+export function resolveBundledDir(rootDir = PLUGIN_ROOT, dataDir = resolveEtdeckHome()) {
   if (process.env.ETDECK_BUNDLE_DIR && fs.existsSync(process.env.ETDECK_BUNDLE_DIR)) {
     return process.env.ETDECK_BUNDLE_DIR;
   }
-  return path.join(rootDir, 'bin', 'bundled');
+  const pluginBundled = path.join(rootDir, 'bin', 'bundled');
+  if (listBundledTargets(pluginBundled).length > 0) {
+    return pluginBundled;
+  }
+  const managed = managedBundledDir(dataDir);
+  if (fs.existsSync(managed)) {
+    return managed;
+  }
+  if (fs.existsSync(pluginBundled)) {
+    return pluginBundled;
+  }
+  return managed;
 }
 
 export function listBundledTargets(bundledDir) {
@@ -159,7 +169,7 @@ export function listBundledTargets(bundledDir) {
   return targets.sort();
 }
 
-export function resolveEtdeckBinary(rootDir = PLUGIN_ROOT) {
+export function resolveEtdeckBinary(rootDir = PLUGIN_ROOT, dataDir = resolveEtdeckHome()) {
   if (process.env.ETDECK_BIN && fs.existsSync(process.env.ETDECK_BIN)) {
     return process.env.ETDECK_BIN;
   }
@@ -169,6 +179,7 @@ export function resolveEtdeckBinary(rootDir = PLUGIN_ROOT) {
   const candidates = [
     path.join(rootDir, 'bin', `etdeck${ext}`),
     path.join(rootDir, 'dist', `etdeck-${goos}-${goarch}${ext}`),
+    managedBinaryPath(dataDir),
     path.join(rootDir, `etdeck${ext}`),
   ];
   for (const cand of candidates) {
@@ -186,6 +197,10 @@ export class EtdeckBridge {
     this.dataDir = options.dataDir || resolveEtdeckHome();
     this.binaryOverride = options.binary || '';
     this.targetOverride = options.targetUrl || '';
+    this.releaseRepo = options.releaseRepo || process.env.ETDECK_RELEASE_REPO || DEFAULT_RELEASE_REPO;
+    this.releaseApiBase = options.releaseApiBase || process.env.ETDECK_RELEASE_API_BASE || 'https://api.github.com';
+    this.skipExecCheck = Boolean(options.skipExecCheck);
+    this.skipEasyTierDownload = Boolean(options.skipEasyTierDownload);
     this.routeDisposers = [];
     this.disposed = false;
   }
@@ -195,11 +210,11 @@ export class EtdeckBridge {
   }
 
   _binary() {
-    return this.binaryOverride || resolveEtdeckBinary(this.pluginRoot);
+    return this.binaryOverride || resolveEtdeckBinary(this.pluginRoot, this.dataDir);
   }
 
   _bundledDir() {
-    return resolveBundledDir(this.pluginRoot);
+    return resolveBundledDir(this.pluginRoot, this.dataDir);
   }
 
   _transport(t) {
@@ -478,13 +493,23 @@ export class EtdeckBridge {
       isLoopback: isLoopbackHost(t.hostname),
       binary: bin,
       binaryExists,
+      managedBinaryPath: managedBinaryPath(this.dataDir),
+      managedBundledDir: managedBundledDir(this.dataDir),
+      canLocalBuild: canBuildFromSource(this.pluginRoot),
+      releaseRepo: this.releaseRepo,
+      expectedAsset: expectedAssetName(),
+      expectedBundleAsset: expectedBundleAssetName(),
       bundledDir,
       bundledTargets,
       dataDir: this.dataDir,
       authIsolation: 'independent-only',
       authHub: this._authHubSnapshot(),
       systemd,
-      lastError: ready ? '' : `本机独立 etdeck 服务 (${t.origin}) 当前未运行`,
+      lastError: ready
+        ? ''
+        : (binaryExists
+          ? `本机独立 etdeck 服务 (${t.origin}) 当前未运行`
+          : `本机尚未安装 etdeck 二进制 (${bin})，可一键自动下载 Release 或本地编译安装`),
     };
   }
 
@@ -497,7 +522,33 @@ export class EtdeckBridge {
     return false;
   }
 
-  async startBackgroundService() {
+  async bootstrapService(options = {}) {
+    const t = this._target();
+    if (!isLoopbackHost(t.hostname)) {
+      throw new Error(`当前 ETDECK_URL (${t.origin}) 指向远端主机，无法在本机安装内核`);
+    }
+    const mode = ['auto', 'release', 'build'].includes(options.mode) ? options.mode : 'auto';
+    const bootstrap = await bootstrapKernel({
+      mode,
+      pluginRoot: this.pluginRoot,
+      dataDir: this.dataDir,
+      repo: this.releaseRepo,
+      apiBase: this.releaseApiBase,
+      version: String(options.version || '').trim(),
+      mirror: String(options.mirror || '').trim(),
+      skipExecCheck: this.skipExecCheck,
+      skipEasyTierDownload: this.skipEasyTierDownload,
+    });
+    if (options.installSystemd) {
+      await this.installSystemdService({ autoBootstrap: false });
+    } else if (options.startAfter !== false) {
+      await this.startBackgroundService({ autoBootstrap: false });
+    }
+    const meta = await this.getMeta();
+    return { ...meta, bootstrap };
+  }
+
+  async startBackgroundService(options = {}) {
     const t = this._target();
     if (!isLoopbackHost(t.hostname)) {
       throw new Error(`当前 ETDECK_URL (${t.origin}) 指向远端主机，无法在本机启动后台服务`);
@@ -511,9 +562,25 @@ export class EtdeckBridge {
       return this.getMeta();
     }
 
-    const bin = this._binary();
+    let bin = this._binary();
+    let bootstrap = null;
     if (!fs.existsSync(bin)) {
-      throw new Error(`找不到 etdeck 二进制 (${bin})，请先在项目目录执行 ./scripts/build-all.sh`);
+      if (options.autoBootstrap !== false) {
+        bootstrap = await bootstrapKernel({
+          mode: 'auto',
+          pluginRoot: this.pluginRoot,
+          dataDir: this.dataDir,
+          repo: this.releaseRepo,
+          apiBase: this.releaseApiBase,
+          mirror: String(options.mirror || '').trim(),
+          skipExecCheck: this.skipExecCheck,
+          skipEasyTierDownload: this.skipEasyTierDownload,
+        });
+        bin = this._binary();
+      }
+      if (!fs.existsSync(bin)) {
+        throw new Error(`找不到 etdeck 二进制 (${bin})，请先在项目目录执行 ./scripts/build-all.sh`);
+      }
     }
     const logDir = path.join(this.dataDir, 'logs');
     fs.mkdirSync(logDir, { recursive: true, mode: 0o700 });
@@ -534,10 +601,11 @@ export class EtdeckBridge {
     if (!ok) {
       throw new Error(`已启动后台进程，但 ${t.origin} 暂未就绪，请检查 ${path.join(logDir, 'etdeck-serve.log')}`);
     }
-    return this.getMeta();
+    const meta = await this.getMeta();
+    return bootstrap ? { ...meta, bootstrap } : meta;
   }
 
-  async installSystemdService() {
+  async installSystemdService(options = {}) {
     if (process.platform !== 'linux') {
       throw new Error('仅 Linux 支持 systemd --user 常驻服务；其他平台可直接点击「启动后台服务」');
     }
@@ -545,9 +613,25 @@ export class EtdeckBridge {
     if (!isLoopbackHost(t.hostname)) {
       throw new Error(`当前 ETDECK_URL (${t.origin}) 指向远端主机，无法安装本机 systemd 服务`);
     }
-    const bin = this._binary();
+    let bin = this._binary();
+    let bootstrap = null;
     if (!fs.existsSync(bin)) {
-      throw new Error(`找不到 etdeck 二进制 (${bin})`);
+      if (options.autoBootstrap !== false) {
+        bootstrap = await bootstrapKernel({
+          mode: 'auto',
+          pluginRoot: this.pluginRoot,
+          dataDir: this.dataDir,
+          repo: this.releaseRepo,
+          apiBase: this.releaseApiBase,
+          mirror: String(options.mirror || '').trim(),
+          skipExecCheck: this.skipExecCheck,
+          skipEasyTierDownload: this.skipEasyTierDownload,
+        });
+        bin = this._binary();
+      }
+      if (!fs.existsSync(bin)) {
+        throw new Error(`找不到 etdeck 二进制 (${bin})`);
+      }
     }
     const unitFile = this._unitPath();
     fs.mkdirSync(path.dirname(unitFile), { recursive: true });
@@ -576,7 +660,8 @@ export class EtdeckBridge {
       await runCmd('systemctl', ['--user', 'start', SYSTEMD_UNIT_NAME], 10000);
       await this._waitReady(8000);
     }
-    return this.getMeta();
+    const meta = await this.getMeta();
+    return bootstrap ? { ...meta, bootstrap } : meta;
   }
 
   async systemdAction(action) {
@@ -676,12 +761,19 @@ export class EtdeckBridge {
         this._sendJson(res, 200, { ok: true, data: await this.getMeta() });
         return;
       }
+      if (subPath === '/service/bootstrap' && req.method === 'POST') {
+        const body = await this._readJsonBody(req, 64 * 1024);
+        this._sendJson(res, 200, { ok: true, data: await this.bootstrapService(body) });
+        return;
+      }
       if (subPath === '/service/start' && req.method === 'POST') {
-        this._sendJson(res, 200, { ok: true, data: await this.startBackgroundService() });
+        const body = await this._readJsonBody(req, 64 * 1024);
+        this._sendJson(res, 200, { ok: true, data: await this.startBackgroundService(body) });
         return;
       }
       if (subPath === '/service/install-systemd' && req.method === 'POST') {
-        this._sendJson(res, 200, { ok: true, data: await this.installSystemdService() });
+        const body = await this._readJsonBody(req, 64 * 1024);
+        this._sendJson(res, 200, { ok: true, data: await this.installSystemdService(body) });
         return;
       }
       if (subPath === '/service/restart' && req.method === 'POST') {

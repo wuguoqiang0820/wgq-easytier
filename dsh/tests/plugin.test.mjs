@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -8,7 +10,15 @@ import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 
 import { apply as applyHostPlugin } from '../index.js';
-import { API_PREFIX, EtdeckBridge } from '../lib/bridge.js';
+import {
+  expectedBundleAssetName,
+  managedBinaryPath,
+  managedBundledDir,
+  mapGoArch,
+  mapGoOS,
+  parseSha256Sums,
+} from '../lib/bootstrap.js';
+import { API_PREFIX, EtdeckBridge, resolveBundledDir, resolveEtdeckBinary } from '../lib/bridge.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
@@ -337,5 +347,106 @@ test('EtdeckBridge optional wgqAuth injection: exposes authHub in /meta and inje
   } finally {
     await upstream.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('EtdeckBridge bootstrapService downloads verified release bundle into dataDir when plugin bin/ is absent', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'etdeck-root-'));
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'etdeck-data-'));
+  const tmpStage = fs.mkdtempSync(path.join(os.tmpdir(), 'etdeck-stage-'));
+
+  const goos = mapGoOS();
+  const goarch = mapGoArch();
+  const ext = process.platform === 'win32' ? '.exe' : '';
+  const targetDir = `${goos}-${goarch}`;
+  const bundleAsset = expectedBundleAssetName();
+
+  // Build a real bundle archive containing etdeck + bundled/<goos>-<goarch>/{etdeck,easytier-core,easytier-cli}
+  const fakeEtdeck = '#!/bin/sh\nexit 0\n';
+  fs.writeFileSync(path.join(tmpStage, `etdeck${ext}`), fakeEtdeck, { mode: 0o755 });
+  const stageTarget = path.join(tmpStage, 'bundled', targetDir);
+  fs.mkdirSync(stageTarget, { recursive: true });
+  fs.writeFileSync(path.join(stageTarget, `etdeck${ext}`), fakeEtdeck, { mode: 0o755 });
+  fs.writeFileSync(path.join(stageTarget, `easytier-core${ext}`), fakeEtdeck, { mode: 0o755 });
+  fs.writeFileSync(path.join(stageTarget, `easytier-cli${ext}`), fakeEtdeck, { mode: 0o755 });
+
+  const archivePath = path.join(tmpStage, bundleAsset);
+  execFileSync('tar', ['-czf', archivePath, '-C', tmpStage, `etdeck${ext}`, 'bundled']);
+  const archiveBytes = fs.readFileSync(archivePath);
+  const goodSha = crypto.createHash('sha256').update(archiveBytes).digest('hex');
+  const badSha = '0'.repeat(64);
+  assert.equal(parseSha256Sums(`${goodSha}  ${bundleAsset}\n`).get(bundleAsset), goodSha);
+
+  let serveBadChecksum = true;
+  const mockGh = await new Promise((resolve) => {
+    const server = http.createServer((req, res) => {
+      const base = `http://127.0.0.1:${server.address().port}`;
+      if (req.url === '/repos/test/wgq-easytier/releases/latest') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          tag_name: 'v0.1.0',
+          assets: [
+            { name: bundleAsset, browser_download_url: `${base}/dl/${bundleAsset}` },
+            { name: 'SHA256SUMS.txt', browser_download_url: `${base}/dl/SHA256SUMS.txt` },
+          ],
+        }));
+        return;
+      }
+      if (req.url === '/dl/SHA256SUMS.txt') {
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end(`${serveBadChecksum ? badSha : goodSha}  ${bundleAsset}\n`);
+        return;
+      }
+      if (req.url === `/dl/${bundleAsset}`) {
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+        res.end(archiveBytes);
+        return;
+      }
+      res.writeHead(404);
+      res.end('not found');
+    });
+    server.listen(0, '127.0.0.1', () => {
+      resolve({
+        url: `http://127.0.0.1:${server.address().port}`,
+        close: () => new Promise((r) => server.close(r)),
+      });
+    });
+  });
+
+  try {
+    const bridge = new EtdeckBridge(null, {
+      pluginRoot: tmpRoot,
+      dataDir: tmpData,
+      targetUrl: 'http://127.0.0.1:18599',
+      releaseRepo: 'test/wgq-easytier',
+      releaseApiBase: mockGh.url,
+      skipExecCheck: true,
+      skipEasyTierDownload: true,
+    });
+
+    // 1. Tampered SHA256 must fail and leave no installed binary
+    await assert.rejects(
+      () => bridge.bootstrapService({ mode: 'release', startAfter: false }),
+      /SHA256 校验失败/,
+    );
+    assert.equal(fs.existsSync(managedBinaryPath(tmpData)), false);
+
+    // 2. Valid SHA256 installs etdeck + bundled binaries into dataDir
+    serveBadChecksum = false;
+    const out = await bridge.bootstrapService({ mode: 'release', startAfter: false });
+    assert.equal(out.bootstrap.method, 'release');
+    assert.equal(out.bootstrap.version, 'v0.1.0');
+    assert.equal(out.bootstrap.isBundle, true);
+    assert.equal(out.bootstrap.verifiedSha256, true);
+    assert.equal(out.bootstrap.sha256, goodSha);
+    assert.equal(out.binaryExists, true);
+    assert.equal(resolveEtdeckBinary(tmpRoot, tmpData), managedBinaryPath(tmpData));
+    assert.equal(resolveBundledDir(tmpRoot, tmpData), managedBundledDir(tmpData));
+    assert.ok(out.bundledTargets.includes(`${goos}/${goarch}`));
+  } finally {
+    await mockGh.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    fs.rmSync(tmpData, { recursive: true, force: true });
+    fs.rmSync(tmpStage, { recursive: true, force: true });
   }
 });
