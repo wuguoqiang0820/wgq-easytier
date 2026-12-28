@@ -18,7 +18,13 @@ import {
   mapGoOS,
   parseSha256Sums,
 } from '../lib/bootstrap.js';
-import { API_PREFIX, EtdeckBridge, resolveBundledDir, resolveEtdeckBinary } from '../lib/bridge.js';
+import {
+  API_PREFIX,
+  EtdeckBridge,
+  renderSystemdUnit,
+  resolveBundledDir,
+  resolveEtdeckBinary,
+} from '../lib/bridge.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
@@ -449,4 +455,17 @@ test('EtdeckBridge bootstrapService downloads verified release bundle into dataD
     fs.rmSync(tmpData, { recursive: true, force: true });
     fs.rmSync(tmpStage, { recursive: true, force: true });
   }
+});
+
+test('renderSystemdUnit emits unquoted absolute WorkingDirectory valid for systemd', () => {
+  const unit = renderSystemdUnit({
+    workingDir: '/home/user/.dsh-auth/installed-plugins/dsh-etdeck',
+    dataDir: '/home/user/.etdeck',
+    bundledDir: '/home/user/.etdeck/bundled',
+    bin: '/home/user/.etdeck/bin/etdeck',
+    listenAddr: '127.0.0.1:18510',
+  });
+  assert.match(unit, /^WorkingDirectory=\/home\/user\/\.dsh-auth\/installed-plugins\/dsh-etdeck$/m);
+  assert.doesNotMatch(unit, /^WorkingDirectory="/m);
+  assert.match(unit, /^ExecStart="\/home\/user\/\.etdeck\/bin\/etdeck" serve /m);
 });

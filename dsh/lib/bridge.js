@@ -96,6 +96,33 @@ function quoteSystemdArg(val) {
   return `"${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/%/g, '%%')}"`;
 }
 
+export function escapeSystemdPath(val) {
+  const s = String(val ?? '').trim();
+  if (!s || /[\r\n\0]/.test(s)) throw new Error('路径包含非法控制字符');
+  return s.replace(/%/g, '%%');
+}
+
+export function renderSystemdUnit({ workingDir, dataDir, bundledDir, bin, listenAddr }) {
+  return [
+    '[Unit]',
+    'Description=wgq-easytier (ETDeck) local control plane and shared mesh client',
+    'After=network-online.target',
+    '',
+    '[Service]',
+    'Type=simple',
+    `WorkingDirectory=${escapeSystemdPath(workingDir)}`,
+    `Environment=${quoteSystemdArg(`ETDECK_HOME=${dataDir}`)}`,
+    `Environment=${quoteSystemdArg(`ETDECK_BUNDLE_DIR=${bundledDir}`)}`,
+    `ExecStart=${quoteSystemdArg(bin)} serve --addr ${quoteSystemdArg(listenAddr)} --home ${quoteSystemdArg(dataDir)}`,
+    'Restart=on-failure',
+    'RestartSec=3s',
+    '',
+    '[Install]',
+    'WantedBy=default.target',
+    '',
+  ].join('\n');
+}
+
 function runCmd(cmd, args, timeoutMs = 8000) {
   return new Promise((resolve, reject) => {
     execFile(cmd, args, { timeout: timeoutMs, encoding: 'utf8' }, (err, stdout, stderr) => {
@@ -557,6 +584,12 @@ export class EtdeckBridge {
 
     const sd = await this._systemdStatus();
     if (sd.supported && sd.installed) {
+      // Auto-repair legacy unit files that had quoted WorkingDirectory="..."
+      try {
+        if (fs.existsSync(sd.unitPath) && /^WorkingDirectory="/m.test(fs.readFileSync(sd.unitPath, 'utf8'))) {
+          return this.installSystemdService(options);
+        }
+      } catch {}
       await runCmd('systemctl', ['--user', 'start', SYSTEMD_UNIT_NAME], 10000);
       await this._waitReady(8000);
       return this.getMeta();
@@ -635,24 +668,13 @@ export class EtdeckBridge {
     }
     const unitFile = this._unitPath();
     fs.mkdirSync(path.dirname(unitFile), { recursive: true });
-    const unit = [
-      '[Unit]',
-      'Description=wgq-easytier (ETDeck) local control plane and shared mesh client',
-      'After=network-online.target',
-      '',
-      '[Service]',
-      'Type=simple',
-      `WorkingDirectory=${quoteSystemdArg(this.pluginRoot)}`,
-      `Environment=${quoteSystemdArg(`ETDECK_HOME=${this.dataDir}`)}`,
-      `Environment=${quoteSystemdArg(`ETDECK_BUNDLE_DIR=${this._bundledDir()}`)}`,
-      `ExecStart=${quoteSystemdArg(bin)} serve --addr ${quoteSystemdArg(formatHostPort(t.hostname, t.port))} --home ${quoteSystemdArg(this.dataDir)}`,
-      'Restart=on-failure',
-      'RestartSec=3s',
-      '',
-      '[Install]',
-      'WantedBy=default.target',
-      '',
-    ].join('\n');
+    const unit = renderSystemdUnit({
+      workingDir: this.pluginRoot,
+      dataDir: this.dataDir,
+      bundledDir: this._bundledDir(),
+      bin,
+      listenAddr: formatHostPort(t.hostname, t.port),
+    });
     fs.writeFileSync(unitFile, unit, { mode: 0o644 });
     await runCmd('systemctl', ['--user', 'daemon-reload'], 8000);
     await runCmd('systemctl', ['--user', 'enable', SYSTEMD_UNIT_NAME], 8000);
