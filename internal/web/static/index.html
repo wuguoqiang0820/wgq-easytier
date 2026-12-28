@@ -142,7 +142,23 @@
             <button type="button" class="wb-subtab" data-mesh-sub="logs">本机运行日志</button>
           </div>
 
-          <div class="et-subpane is-active" id="mesh-sub-topo">
+          <div class="et-subpane is-active wb-stack" id="mesh-sub-topo">
+            <div class="et-flow-card">
+              <div class="et-flow-head">
+                <div class="wb-row">
+                  <span class="wb-dot is-subtle" id="flow-dot"></span>
+                  <span class="wb-strong">实时架构与数据流转拓扑</span>
+                  <span class="wb-badge wb-badge-subtle wb-mono" id="flow-nic-badge">物理网卡探测中</span>
+                </div>
+                <div class="wb-row wb-xs">
+                  <span class="et-flow-legend"><i class="wb-dot-sm is-info"></i>控制面</span>
+                  <span class="et-flow-legend"><i class="wb-dot-sm is-ok"></i>数据面直连</span>
+                  <span class="et-flow-legend"><i class="wb-dot-sm is-warn"></i>中转链路</span>
+                  <button type="button" class="wb-btn wb-btn-primary wb-btn-xs" id="btn-toggle-live-flow">实时流转 3s · 开</button>
+                </div>
+              </div>
+              <div class="et-flow-canvas-wrap" id="mesh-flow-diagram"></div>
+            </div>
             <div class="wb-table-wrap wb-scroll-table">
               <table class="wb-table">
                 <thead>
@@ -168,12 +184,26 @@
               <div class="wb-subcard wb-row wb-between">
                 <div>
                   <div class="wb-strong">无 TUN 免管理员权限模式 (No-TUN)</div>
-                  <div class="wb-xs wb-muted">关闭时使用虚拟网卡共享整个 EasyTier 内网；开启时免管理员权限，配合下方端口转发使用。</div>
+                  <div class="wb-xs wb-muted">开启后不创建虚拟网卡，避免与系统代理 TUN 冲突且免管理员权限；搭配下方 SOCKS5 代理或端口转发访问内网。</div>
                 </div>
                 <label class="et-switch-wrap">
                   <input type="checkbox" name="localNoTun" class="wb-hidden" />
                   <span class="wb-switch" data-switch-for="localNoTun"><span class="wb-switch-thumb"></span></span>
                 </label>
+              </div>
+              <div class="wb-subcard wb-row wb-between">
+                <div>
+                  <div class="wb-strong">绕过本机 TUN 代理（物理网卡直出）</div>
+                  <div class="wb-xs wb-muted">自动识别物理出口网卡并绑定源 IP 转发 TCP/UDP；本机无论开关系统 TUN 代理均不受影响且恢复 UDP 直连。</div>
+                </div>
+                <label class="et-switch-wrap">
+                  <input type="checkbox" name="localBypassHostTun" class="wb-hidden" />
+                  <span class="wb-switch" data-switch-for="localBypassHostTun"><span class="wb-switch-thumb"></span></span>
+                </label>
+              </div>
+              <div class="wb-field">
+                <label class="wb-label">本机内网 SOCKS5 代理入口（No-TUN 推荐，如 127.0.0.1:10880 或 10880，留空关闭）</label>
+                <input class="wb-input wb-mono" name="localSocks5Proxy" placeholder="127.0.0.1:10880" />
               </div>
               <div class="wb-field">
                 <label class="wb-label">本机向外共享的局域网子网 CIDR（逗号分隔，如 192.168.1.0/24）</label>
@@ -370,6 +400,7 @@
                 <label class="wb-subcard wb-row wb-between"><span class="wb-xs">启用 KCP 弱网加速</span><input type="checkbox" name="enableKcpProxy" /></label>
                 <label class="wb-subcard wb-row wb-between"><span class="wb-xs">启用 QUIC 代理</span><input type="checkbox" name="enableQuicProxy" /></label>
                 <label class="wb-subcard wb-row wb-between"><span class="wb-xs">服务端无 TUN 纯中继模式</span><input type="checkbox" name="serverNoTun" /></label>
+                <label class="wb-subcard wb-row wb-between"><span class="wb-xs">新成员客户端默认无 TUN 模式</span><input type="checkbox" name="defaultClientNoTun" /></label>
               </div>
               <div class="wb-actions">
                 <button type="submit" class="wb-btn wb-btn-primary">保存配置并重启 EasyTier</button>

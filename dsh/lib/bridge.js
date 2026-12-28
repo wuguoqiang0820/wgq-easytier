@@ -22,6 +22,52 @@ const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '
 export const API_PREFIX = '/api/etdeck';
 const DEFAULT_TARGET_URL = 'http://127.0.0.1:18510';
 const SYSTEMD_UNIT_NAME = 'etdeck.service';
+const AUTH_CONSUMER_ID = 'dsh-etdeck';
+
+const AUTH_SSH_INJECT_ROUTES = new Map([
+  ['/api/v1/deploy/scan', 'ssh.scan'],
+  ['/api/v1/deploy/server', 'ssh.deploy'],
+  ['/api/v1/deploy/uninstall', 'ssh.uninstall'],
+  ['/api/v1/deploy/register-admin', 'ssh.register-admin'],
+]);
+const AUTH_ACCOUNT_LOGIN_ROUTE = '/api/v1/servers/login';
+
+function expandHomeKeyPath(rawPath) {
+  const s = String(rawPath || '').trim();
+  if (!s) return '';
+  if (s === '~') return os.homedir();
+  if (s.startsWith('~/') || s.startsWith('~\\')) {
+    return path.join(os.homedir(), s.slice(2));
+  }
+  return s;
+}
+
+function parseAccountEndpoint(rawEndpoint) {
+  const raw = String(rawEndpoint || '').trim();
+  if (!raw) return { endpoint: '', host: '', hubPort: 0 };
+  if (/^https?:\/\//i.test(raw)) {
+    try {
+      const u = new URL(raw);
+      return {
+        endpoint: raw,
+        host: u.hostname,
+        hubPort: u.port ? Number(u.port) : (u.protocol === 'http:' ? 80 : 443),
+      };
+    } catch {
+      return { endpoint: raw, host: '', hubPort: 0 };
+    }
+  }
+  try {
+    const u = new URL(`https://${raw}`);
+    return {
+      endpoint: raw,
+      host: u.hostname,
+      hubPort: u.port ? Number(u.port) : 0,
+    };
+  } catch {
+    return { endpoint: raw, host: raw, hubPort: 0 };
+  }
+}
 
 function mapGoOS(p = process.platform) {
   if (p === 'win32') return 'windows';
@@ -220,6 +266,202 @@ export class EtdeckBridge {
     }
   }
 
+  _resolveWgqAuth() {
+    const ctx = this.ctx;
+    if (!ctx || typeof ctx !== 'object') return null;
+    const svc = typeof ctx.get === 'function' ? ctx.get('wgqAuth') : ctx.wgqAuth;
+    if (!svc || typeof svc !== 'object' || svc.version !== 1 || typeof svc.getStatus !== 'function') {
+      return null;
+    }
+    return svc;
+  }
+
+  _authHubSnapshot() {
+    const auth = this._resolveWgqAuth();
+    if (!auth) {
+      return {
+        available: false,
+        state: 'unavailable',
+        unlocked: false,
+        expiresAt: null,
+        sshHosts: [],
+        accounts: [],
+      };
+    }
+    const st = auth.getStatus();
+    if (!st?.unlocked) {
+      return {
+        available: true,
+        state: st?.state || 'locked',
+        unlocked: false,
+        expiresAt: null,
+        sshHosts: [],
+        accounts: [],
+      };
+    }
+    return {
+      available: true,
+      state: st.state,
+      unlocked: true,
+      expiresAt: st.expiresAt || null,
+      sshHosts: typeof auth.listSshHosts === 'function'
+        ? auth.listSshHosts({ consumer: AUTH_CONSUMER_ID })
+        : [],
+      accounts: typeof auth.listAccounts === 'function'
+        ? auth.listAccounts({
+            consumer: AUTH_CONSUMER_ID,
+            service: 'easytier',
+            requireFields: ['username', 'password'],
+          })
+        : [],
+    };
+  }
+
+  async _injectAuthHubIntoBody(normalizedSubPath, body) {
+    if (!body || typeof body !== 'object') return body;
+    const next = { ...body };
+
+    // 1. Optional SSH credential injection (scan / deploy / uninstall / register-admin)
+    const sshPurpose = AUTH_SSH_INJECT_ROUTES.get(normalizedSubPath);
+    if (sshPurpose && next.sshProfileId) {
+      const auth = this._resolveWgqAuth();
+      if (!auth || typeof auth.resolveSshHost !== 'function') {
+        throw Object.assign(new Error('未检测到凭据中心插件 (@wgq/dsh-auth)'), {
+          statusCode: 503,
+          code: 'AUTH_UNAVAILABLE',
+        });
+      }
+      const profileId = String(next.sshProfileId).trim();
+      const resolved = await auth.resolveSshHost(profileId, {
+        consumer: AUTH_CONSUMER_ID,
+        purpose: sshPurpose,
+        origin: 'ui',
+      });
+      let effectiveKeyPem = resolved.privateKey ? String(resolved.privateKey) : '';
+      if (!effectiveKeyPem && resolved.keyPath) {
+        const expanded = expandHomeKeyPath(resolved.keyPath);
+        if (!fs.existsSync(expanded)) {
+          throw Object.assign(new Error(`凭据中心引用的私钥文件不存在: ${expanded}`), {
+            statusCode: 400,
+            code: 'AUTH_KEY_FILE_MISSING',
+          });
+        }
+        effectiveKeyPem = fs.readFileSync(expanded, 'utf8');
+      }
+
+      delete next.sshProfileId;
+      next.host = String(resolved.host || '').trim();
+      next.sshPort = Number(resolved.port) || 22;
+      next.sshUser = String(resolved.user || 'root').trim() || 'root';
+      if (resolved.password) next.sshPassword = String(resolved.password);
+      if (effectiveKeyPem) next.sshKey = effectiveKeyPem;
+      if (resolved.passphrase) next.sshKeyPass = String(resolved.passphrase);
+      if (resolved.sudoPassword && !next.sudoPassword) next.sudoPassword = String(resolved.sudoPassword);
+      if (resolved.insecureIgnoreHostKey) next.sshInsecure = true;
+    }
+
+    // 2. Optional Account+Password credential injection for Hub Login
+    if (normalizedSubPath === AUTH_ACCOUNT_LOGIN_ROUTE && next.accountProfileId) {
+      const auth = this._resolveWgqAuth();
+      if (!auth || typeof auth.resolveAccount !== 'function') {
+        throw Object.assign(new Error('未检测到凭据中心插件 (@wgq/dsh-auth)'), {
+          statusCode: 503,
+          code: 'AUTH_UNAVAILABLE',
+        });
+      }
+      const profileId = String(next.accountProfileId).trim();
+      const resolved = await auth.resolveAccount(profileId, {
+        consumer: AUTH_CONSUMER_ID,
+        purpose: 'hub.login',
+        origin: 'ui',
+      });
+
+      delete next.accountProfileId;
+      const parsedEp = parseAccountEndpoint(resolved.endpoint);
+      if (!String(next.endpoint || '').trim() && !String(next.host || '').trim()) {
+        if (parsedEp.endpoint) next.endpoint = parsedEp.endpoint;
+        if (parsedEp.host) next.host = parsedEp.host;
+        if (parsedEp.hubPort > 0) next.hubPort = parsedEp.hubPort;
+      }
+      if (!String(next.name || '').trim() && resolved.name) {
+        next.name = String(resolved.name);
+      }
+      next.username = String(resolved.username || '').trim();
+      next.password = String(resolved.password || '');
+    }
+
+    // 3. Optional Account+Password injection for initial admin during SSH deploy
+    if (normalizedSubPath === '/api/v1/deploy/server' && next.adminAccountProfileId) {
+      const auth = this._resolveWgqAuth();
+      if (!auth || typeof auth.resolveAccount !== 'function') {
+        throw Object.assign(new Error('未检测到凭据中心插件 (@wgq/dsh-auth)'), {
+          statusCode: 503,
+          code: 'AUTH_UNAVAILABLE',
+        });
+      }
+      const profileId = String(next.adminAccountProfileId).trim();
+      const resolved = await auth.resolveAccount(profileId, {
+        consumer: AUTH_CONSUMER_ID,
+        purpose: 'ssh.deploy-init-admin',
+        origin: 'ui',
+      });
+      delete next.adminAccountProfileId;
+      next.adminUser = String(resolved.username || '').trim();
+      next.adminPass = String(resolved.password || '');
+    }
+
+    // 4. Optional Account+Password injection for SSH admin registration
+    if (normalizedSubPath === '/api/v1/deploy/register-admin' && next.accountProfileId) {
+      const auth = this._resolveWgqAuth();
+      if (!auth || typeof auth.resolveAccount !== 'function') {
+        throw Object.assign(new Error('未检测到凭据中心插件 (@wgq/dsh-auth)'), {
+          statusCode: 503,
+          code: 'AUTH_UNAVAILABLE',
+        });
+      }
+      const profileId = String(next.accountProfileId).trim();
+      const resolved = await auth.resolveAccount(profileId, {
+        consumer: AUTH_CONSUMER_ID,
+        purpose: 'ssh.register-admin-account',
+        origin: 'ui',
+      });
+      delete next.accountProfileId;
+      next.username = String(resolved.username || '').trim();
+      next.password = String(resolved.password || '');
+    }
+
+    return next;
+  }
+
+  _readJsonBody(req, maxBytes = 512 * 1024) {
+    return new Promise((resolve, reject) => {
+      const chunks = [];
+      let total = 0;
+      req.on('data', (chunk) => {
+        total += chunk.length;
+        if (total > maxBytes) {
+          req.destroy();
+          reject(new Error('请求体过大'));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      req.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8').trim();
+        if (!text) {
+          resolve({});
+          return;
+        }
+        try {
+          resolve(JSON.parse(text));
+        } catch {
+          reject(new Error('无效的 JSON 请求体'));
+        }
+      });
+      req.on('error', reject);
+    });
+  }
+
   async getMeta() {
     const t = this._target();
     const bin = this._binary();
@@ -240,6 +482,7 @@ export class EtdeckBridge {
       bundledTargets,
       dataDir: this.dataDir,
       authIsolation: 'independent-only',
+      authHub: this._authHubSnapshot(),
       systemd,
       lastError: ready ? '' : `本机独立 etdeck 服务 (${t.origin}) 当前未运行`,
     };
@@ -363,15 +606,33 @@ export class EtdeckBridge {
     res.end(JSON.stringify(payload));
   }
 
-  _proxyToUpstream(req, res, upstreamPathWithQuery) {
+  _proxyToUpstream(req, res, upstreamPathWithQuery, rewrittenBodyBuf = null) {
     const t = this._target();
     // STRICT AUTH ISOLATION: Strip ALL DSH auth headers & cookies so DSH login is NEVER reused!
-    const headers = { ...req.headers };
-    delete headers.cookie;
-    delete headers.authorization;
-    delete headers['x-dsh-user'];
-    delete headers['x-dsh-token'];
+    const headers = {};
+    for (const [k, v] of Object.entries(req.headers || {})) {
+      const low = k.toLowerCase();
+      if (
+        low === 'host'
+        || low === 'cookie'
+        || low === 'authorization'
+        || low === 'x-dsh-user'
+        || low === 'x-dsh-token'
+        || low === 'origin'
+        || low === 'referer'
+      ) {
+        continue;
+      }
+      if (rewrittenBodyBuf && (low === 'content-length' || low === 'transfer-encoding' || low === 'content-type')) {
+        continue;
+      }
+      if (v !== undefined) headers[k] = v;
+    }
     headers.host = formatHostPort(t.hostname, t.port);
+    if (rewrittenBodyBuf) {
+      headers['content-type'] = 'application/json; charset=utf-8';
+      headers['content-length'] = String(rewrittenBodyBuf.length);
+    }
 
     const upReq = this._transport(t).request(
       {
@@ -396,7 +657,11 @@ export class EtdeckBridge {
     upReq.on('timeout', () => {
       upReq.destroy(new Error('请求超时'));
     });
-    req.pipe(upReq);
+    if (rewrittenBodyBuf) {
+      upReq.end(rewrittenBodyBuf);
+    } else {
+      req.pipe(upReq);
+    }
   }
 
   async handleHttp(req, res) {
@@ -431,7 +696,39 @@ export class EtdeckBridge {
         this._sendJson(res, 200, { ok: true, data: await this.systemdAction('uninstall') });
         return;
       }
-      this._proxyToUpstream(req, res, subPath + search);
+
+      if (/[\r\n\0\\]/.test(subPath) || /%2e|%2f/i.test(subPath) || subPath.includes('..')) {
+        this._sendJson(res, 400, { ok: false, error: 'invalid request path' });
+        return;
+      }
+      const normalizedSubPath = path.posix.normalize(subPath);
+
+      let rewrittenBodyBuf = null;
+      const canInjectRoute = req.method === 'POST'
+        && (AUTH_SSH_INJECT_ROUTES.has(normalizedSubPath) || normalizedSubPath === AUTH_ACCOUNT_LOGIN_ROUTE);
+      if (canInjectRoute) {
+        let parsedBody;
+        try {
+          parsedBody = await this._readJsonBody(req, 512 * 1024);
+        } catch (err) {
+          this._sendJson(res, 400, { ok: false, error: err?.message || '无效的 JSON 请求体' });
+          return;
+        }
+        try {
+          const finalBody = await this._injectAuthHubIntoBody(normalizedSubPath, parsedBody);
+          rewrittenBodyBuf = Buffer.from(JSON.stringify(finalBody), 'utf8');
+        } catch (err) {
+          const code = err && typeof err.statusCode === 'number' ? err.statusCode : 500;
+          this._sendJson(res, code, {
+            ok: false,
+            code: err?.code || 'AUTH_INJECT_ERROR',
+            error: err?.message || String(err),
+          });
+          return;
+        }
+      }
+
+      this._proxyToUpstream(req, res, normalizedSubPath + search, rewrittenBodyBuf);
     } catch (err) {
       this._sendJson(res, 400, { ok: false, error: err?.message || String(err) });
     }

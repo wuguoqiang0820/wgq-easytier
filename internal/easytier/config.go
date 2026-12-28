@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -71,6 +73,8 @@ type ClientConfig struct {
 	EnableKCPProxy  bool          `json:"enableKcpProxy"`
 	EnableQUICProxy bool          `json:"enableQuicProxy"`
 	Socks5Proxy     string        `json:"socks5Proxy,omitempty"`
+	BindDevice      *bool         `json:"bindDevice,omitempty"`
+	BypassHostTun   bool          `json:"bypassHostTun,omitempty"`
 }
 
 func RenderServerTOML(cfg ServerConfig) string {
@@ -153,8 +157,13 @@ func RenderClientTOML(cfg ClientConfig) string {
 	} else {
 		b.WriteString("dhcp = true\n")
 	}
-	// Client listens on random ephemeral port for direct P2P hole-punching
-	b.WriteString("listeners = []\n")
+	// Client listens on ephemeral UDP/TCP ports (EasyTier automatically adds
+	// non-fatal IPv6 shadow listeners [::]:0 when IPv6 is available), enabling
+	// LAN and direct public IPv6 P2P connections in addition to NAT hole-punching.
+	b.WriteString("listeners = [\n")
+	b.WriteString("  \"udp://0.0.0.0:0\",\n")
+	b.WriteString("  \"tcp://0.0.0.0:0\",\n")
+	b.WriteString("]\n")
 
 	if strings.TrimSpace(cfg.Socks5Proxy) != "" {
 		fmt.Fprintf(&b, "socks5_proxy = %q\n", strings.TrimSpace(cfg.Socks5Proxy))
@@ -204,7 +213,45 @@ func RenderClientTOML(cfg ClientConfig) string {
 	fmt.Fprintf(&b, "multi_thread = true\n")
 	fmt.Fprintf(&b, "enable_kcp_proxy = %v\n", cfg.EnableKCPProxy)
 	fmt.Fprintf(&b, "enable_quic_proxy = %v\n", cfg.EnableQUICProxy)
+	if cfg.BindDevice != nil {
+		fmt.Fprintf(&b, "bind_device = %v\n", *cfg.BindDevice)
+	}
 	return b.String()
+}
+
+// NormalizeSocks5Proxy validates and normalizes user input such as
+// "10880", "127.0.0.1:10880", or "socks5://127.0.0.1:10880"
+// into an EasyTier TOML `socks5_proxy` URL (e.g. "socks5://127.0.0.1:10880").
+func NormalizeSocks5Proxy(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", nil
+	}
+	if port, err := strconv.Atoi(s); err == nil {
+		if port < 1 || port > 65535 {
+			return "", fmt.Errorf("无效的 SOCKS5 端口: %d（有效范围 1-65535）", port)
+		}
+		return fmt.Sprintf("socks5://127.0.0.1:%d", port), nil
+	}
+	if !strings.Contains(s, "://") {
+		s = "socks5://" + s
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return "", fmt.Errorf("无效的 SOCKS5 地址: %q", raw)
+	}
+	if !strings.EqualFold(u.Scheme, "socks5") {
+		return "", fmt.Errorf("SOCKS5 地址协议必须为 socks5://，当前为 %q", u.Scheme)
+	}
+	host, portStr, err := net.SplitHostPort(u.Host)
+	if err != nil || strings.TrimSpace(host) == "" {
+		return "", fmt.Errorf("SOCKS5 地址需包含主机与端口（如 127.0.0.1:10880）: %q", raw)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return "", fmt.Errorf("无效的 SOCKS5 端口: %q", portStr)
+	}
+	return fmt.Sprintf("socks5://%s", net.JoinHostPort(host, strconv.Itoa(port))), nil
 }
 
 // ValidateServerTOML performs structural sanity validation before saving edited TOML.

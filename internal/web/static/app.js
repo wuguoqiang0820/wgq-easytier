@@ -3,6 +3,7 @@ import { initThemeToggle } from './vendor/theme.js';
 const state = {
   items: [],
   selectedId: '',
+  liveFlow: true,
 };
 
 const $ = (s) => document.querySelector(s);
@@ -162,7 +163,19 @@ function renderActivePanel() {
   const rb = $('#active-role-badge');
   rb.className = `wb-badge ${s.role === 'admin' ? 'wb-badge-warn' : 'wb-badge-info'}`;
   rb.textContent = s.role === 'admin' ? '管理员账号' : '普通成员';
-  $('#active-meta').textContent = `独立账号: ${s.username} · 分配 IP: ${s.assignedIpv4 || 'DHCP 自动'} · 模式: ${s.localNoTun ? 'No-TUN 端口转发' : 'TUN 全内网共享'}`;
+  const metaParts = [
+    `独立账号: ${s.username}`,
+    `分配 IP: ${s.assignedIpv4 || 'DHCP 自动'}`,
+    `模式: ${s.localNoTun ? 'No-TUN (SOCKS5/端口转发)' : 'TUN 全内网共享'}`,
+  ];
+  if (r.running && r.bypassHostTun) {
+    metaParts.push(`本机 TUN 绕过: ${r.bypassInterface || '物理网卡'} (${r.bypassSourceIp || '-'})`);
+  } else if (s.localBypassHostTun) {
+    metaParts.push('本机 TUN 绕过: 已启用');
+  }
+  const activeSocks5 = r.running ? r.socks5Proxy : s.localSocks5Proxy;
+  if (activeSocks5) metaParts.push(`SOCKS5: ${activeSocks5}`);
+  $('#active-meta').textContent = metaParts.join(' · ');
   $('#stat-net').textContent = s.networkName || '-';
   $('#stat-vip').textContent = s.assignedIpv4 || 'DHCP';
   $('#btn-join-mesh').classList.toggle('wb-hidden', Boolean(r.running));
@@ -170,11 +183,232 @@ function renderActivePanel() {
 
   const pf = $('#prefs-form');
   pf.localNoTun.checked = Boolean(s.localNoTun);
+  pf.localBypassHostTun.checked = Boolean(s.localBypassHostTun);
+  pf.localSocks5Proxy.value = s.localSocks5Proxy || '';
   pf.localProxyCidrs.value = (s.localProxyCidrs || []).join(',');
   pf.localPortForwards.value = (s.localPortForwards || [])
     .map((x) => `${x.proto || 'tcp'},${x.bindAddr},${x.dstAddr}${x.comment ? ',' + x.comment : ''}`)
     .join('\n');
   syncSwitches();
+}
+
+function formatBytes(n) {
+  const v = Number(n || 0);
+  if (!Number.isFinite(v) || v <= 0) return '0 B';
+  if (v < 1024) return `${v} B`;
+  if (v < 1024 * 1024) return `${(v / 1024).toFixed(1)} KB`;
+  if (v < 1024 * 1024 * 1024) return `${(v / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(v / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function shortText(s, max = 24) {
+  const str = String(s ?? '');
+  return str.length > max ? `${str.slice(0, max - 1)}…` : str;
+}
+
+function extractRemotePorts(topo, bypassMappings) {
+  const ports = new Set();
+  (bypassMappings || []).forEach((m) => {
+    const idx = String(m.remoteAddr || '').lastIndexOf(':');
+    if (idx > 0) ports.add(String(m.remoteAddr).slice(idx + 1));
+  });
+  const listeners = topo?.remote?.topology?.node?.listeners || [];
+  listeners.forEach((l) => {
+    const m = String(l).match(/^(?:tcp|udp|ws|wss):\/\/[^/]+:(\d+)/i);
+    if (m) ports.add(m[1]);
+  });
+  return ports.size ? Array.from(ports).map((p) => `:${p}`).join(' / ') : ':11010';
+}
+
+function renderFlowDiagram(item, topo) {
+  const wrap = $('#mesh-flow-diagram');
+  if (!wrap || !item) return;
+  const server = item.server;
+  const runner = topo.runner || item.runner || {};
+  const host = topo.host || {};
+  const localPeers = topo.local?.peers || [];
+  const remotePeers = topo.remote?.topology?.peers || [];
+  const localNode = localPeers.find((p) => String(p.cost || '').toLowerCase() === 'local');
+  const remoteNodeInfo = topo.remote?.topology?.node || {};
+  const remoteLocalPeer = remotePeers.find((p) => String(p.cost || '').toLowerCase() === 'local');
+
+  const hostName = host.hostname || localNode?.hostname || '本机设备';
+  const etdeckAddr = host.etdeckAddr || window.location.host || '127.0.0.1:18510';
+  const physIp = runner.bypassSourceIp || host.physicalIp || '自动探测中';
+  const physIface = runner.bypassInterface || host.physicalInterface || '物理网卡';
+  const localVip = localNode?.ipv4 || server.assignedIpv4 || (runner.running ? 'DHCP 分配中' : '未加入');
+
+  const bypassMappings = (runner.bypassMappings && runner.bypassMappings.length ? runner.bypassMappings : host.bypassMappings) || [];
+  const totalBypassTx = bypassMappings.reduce((acc, m) => acc + Number(m.txBytes || 0), 0);
+  const totalBypassRx = bypassMappings.reduce((acc, m) => acc + Number(m.rxBytes || 0), 0);
+  const loopbackSummary = bypassMappings.length
+    ? bypassMappings.map((m) => `${m.scheme}:${String(m.localAddr || '').split(':').pop()}`).join(' · ')
+    : (runner.bypassHostTun ? '127.0.0.1:动态端口' : '待加入后分配');
+
+  const remoteHost = server.host || '-';
+  const remoteHubAddr = `${remoteHost}:${server.hubPort || 18500}`;
+  const remoteServerName = remoteNodeInfo.hostname || remoteLocalPeer?.hostname || server.name || remoteHost;
+  const remoteServerVip = remoteLocalPeer?.ipv4 || topo.remote?.serverIpv4 || '-';
+  const remotePorts = extractRemotePorts(topo, bypassMappings);
+
+  const activePeers = localPeers.length ? localPeers : remotePeers;
+  const relayPeer = localPeers.find((p) =>
+    p.hostname === remoteServerName || (remoteServerVip && p.ipv4 && remoteServerVip.startsWith(p.ipv4)),
+  );
+  const otherPeers = activePeers.filter((p) => {
+    const isSelf = String(p.cost || '').toLowerCase() === 'local'
+      || (localNode && p.hostname === localNode.hostname);
+    const isServer = p.hostname === remoteServerName
+      || (remoteServerVip && p.ipv4 && remoteServerVip.startsWith(p.ipv4));
+    return !isSelf && !isServer;
+  });
+  const shownPeers = otherPeers.slice(0, 3);
+  const extraPeers = Math.max(0, otherPeers.length - shownPeers.length);
+
+  const isLoggedIn = Boolean(server.loggedIn);
+  const isRunning = Boolean(runner.running);
+  const bypassEnabled = Boolean(runner.running ? runner.bypassHostTun : server.localBypassHostTun);
+  const noTunEnabled = Boolean(runner.running ? runner.noTun : server.localNoTun);
+  const socks5Addr = (runner.running ? runner.socks5Proxy : server.localSocks5Proxy) || '';
+  const forwardsCount = (server.localPortForwards || []).length;
+
+  const entryTitle = noTunEnabled
+    ? (socks5Addr ? 'SOCKS5 内网入口' : (forwardsCount ? `端口转发 (${forwardsCount} 条)` : 'No-TUN 入口'))
+    : '虚拟网卡 TUN';
+  const entrySub = noTunEnabled
+    ? (socks5Addr ? socks5Addr.replace(/^socks5:\/\//i, '') : (forwardsCount ? '127.0.0.1 映射端口' : '未配 SOCKS5/转发'))
+    : (localVip || 'DHCP 自动');
+
+  const tunnelProto = relayPeer?.tunnelProto || (bypassMappings.length ? bypassMappings.map((m) => m.scheme).join(',') : 'tcp/udp');
+  const tunnelLat = relayPeer?.latencyMs && relayPeer.latencyMs !== '-' ? `${relayPeer.latencyMs} ms` : (isRunning ? '协商中' : '未连接');
+  const tunnelTraffic = bypassMappings.length
+    ? `↑${formatBytes(totalBypassTx)} / ↓${formatBytes(totalBypassRx)}`
+    : (relayPeer ? `↓${relayPeer.rxBytes || '0'} / ↑${relayPeer.txBytes || '0'}` : '待连接');
+
+  $('#flow-dot').className = `wb-dot ${isRunning ? 'is-ok is-pulse' : (isLoggedIn ? 'is-info' : 'is-subtle')}`;
+  $('#flow-nic-badge').textContent = `${physIface} · ${physIp}`;
+
+  const edgeSvg = (d, cls, active, dur = '2.4s', bidirectional = false) => {
+    let out = `<path d="${d}" class="et-flow-path ${cls}${active ? ' is-live' : ' is-idle'}" />`;
+    if (active) {
+      out += `<circle r="3.4" class="et-flow-orb ${cls}"><animateMotion dur="${dur}" repeatCount="indefinite" path="${d}" /></circle>`;
+      if (bidirectional) {
+        out += `<circle r="3.0" class="et-flow-orb ${cls}"><animateMotion dur="${dur}" begin="1.1s" repeatCount="indefinite" keyPoints="1;0" keyTimes="0;1" calcMode="linear" path="${d}" /></circle>`;
+      }
+    }
+    return out;
+  };
+
+  const peerBoxWidth = shownPeers.length <= 1 ? 376 : (shownPeers.length === 2 ? 182 : 120);
+  const peerGap = 12;
+  const peerEdges = shownPeers.map((p, idx) => {
+    const px = 494 + idx * (peerBoxWidth + peerGap) + peerBoxWidth / 2;
+    const isDirect = Boolean(p.isDirectP2p);
+    const cls = isDirect ? 'is-data' : 'is-relay';
+    const d = `M ${Math.min(840, Math.max(540, px))} 246 C ${px} 276, ${px} 288, ${px} 316`;
+    return edgeSvg(d, cls, isRunning || Boolean(remotePeers.length), isDirect ? '1.8s' : '2.3s', true);
+  }).join('');
+
+  const peerCards = shownPeers.length
+    ? shownPeers.map((p, idx) => {
+        const x = 494 + idx * (peerBoxWidth + peerGap);
+        const isDirect = Boolean(p.isDirectP2p);
+        const nameMax = shownPeers.length === 1 ? 26 : (shownPeers.length === 2 ? 16 : 11);
+        const metaMax = shownPeers.length === 3 ? 14 : 24;
+        const latStr = p.latencyMs && p.latencyMs !== '-' ? `${p.latencyMs}ms` : '-';
+        const subStr = p.rxBytes && p.rxBytes !== '-' ? `↓${p.rxBytes} / ↑${p.txBytes || '0'}` : (p.natType || '-');
+        return `
+          <rect x="${x}" y="316" width="${peerBoxWidth}" height="82" rx="10" class="et-flow-node ${isDirect ? 'is-data' : 'is-relay'}" />
+          <circle cx="${x + peerBoxWidth - 14}" cy="332" r="4" class="et-flow-status ${isDirect ? 'is-ok' : 'is-warn'}" />
+          <text x="${x + 12}" y="336" class="et-flow-node-title">${esc(shortText(p.hostname || '成员设备', nameMax))}</text>
+          <text x="${x + 12}" y="356" class="et-flow-node-mono">${esc(shortText(p.ipv4 || 'DHCP', 18))}</text>
+          <text x="${x + 12}" y="374" class="et-flow-node-mono">${esc(shortText(`${p.cost || '-'} · ${latStr}`, metaMax))}</text>
+          <text x="${x + 12}" y="390" class="et-flow-node-sub">${esc(shortText(subStr, metaMax + 2))}</text>
+        `;
+      }).join('')
+    : `
+      <rect x="494" y="316" width="398" height="82" rx="10" class="et-flow-node is-empty" />
+      <text x="693" y="352" text-anchor="middle" class="et-flow-node-title">暂未发现其他在线成员节点</text>
+      <text x="693" y="374" text-anchor="middle" class="et-flow-node-sub">其他设备加入同一共享内网后将自动在此实时呈现</text>
+    `;
+
+  wrap.innerHTML = `
+    <svg class="et-flow-svg" viewBox="0 0 920 432" role="img" aria-label="EasyTier 控制面与数据面实时流转图">
+      <rect x="12" y="12" width="432" height="408" rx="14" class="et-flow-zone" />
+      <text x="26" y="34" class="et-flow-zone-title">本机节点 · ${esc(shortText(hostName, 26))}</text>
+      <text x="430" y="34" text-anchor="end" class="et-flow-zone-sub">${esc(`${physIface} (${physIp})`)}</text>
+
+      <rect x="476" y="12" width="432" height="408" rx="14" class="et-flow-zone" />
+      <text x="490" y="34" class="et-flow-zone-title">远端服务器 · ${esc(shortText(server.name || remoteHost, 24))}</text>
+      <text x="894" y="34" text-anchor="end" class="et-flow-zone-sub">${esc(server.networkName || '-')}</text>
+
+      ${edgeSvg('M 196 84 L 236 84', 'is-ctrl', true, '2.2s', true)}
+      ${edgeSvg('M 426 84 L 494 84', 'is-ctrl', isLoggedIn, '2.0s', true)}
+      ${edgeSvg('M 692 84 L 728 84', 'is-ctrl', isLoggedIn, '2.6s', false)}
+      ${edgeSvg('M 331 118 L 331 158', 'is-ctrl', isRunning, '2.4s', false)}
+      ${edgeSvg('M 196 192 L 236 192', 'is-data', isRunning && Boolean(socks5Addr || !noTunEnabled || forwardsCount), '1.8s', true)}
+      ${edgeSvg('M 331 228 L 331 272', 'is-data', isRunning, '1.6s', true)}
+      ${edgeSvg('M 426 312 C 466 312, 456 206, 494 206', 'is-data', isRunning, '1.7s', true)}
+      ${peerEdges}
+
+      <rect x="432" y="65" width="56" height="18" rx="9" class="et-flow-pill is-ctrl" />
+      <text x="460" y="77" text-anchor="middle" class="et-flow-pill-txt is-ctrl">控制面</text>
+      <text x="340" y="142" class="et-flow-edge-note">拉起托管</text>
+      <text x="340" y="254" class="et-flow-edge-note">${bypassEnabled ? '127.0.0.1 回环' : '本地进程'}</text>
+      <rect x="416" y="242" width="92" height="20" rx="10" class="et-flow-pill ${isRunning ? 'is-data' : 'is-idle'}" />
+      <text x="462" y="255" text-anchor="middle" class="et-flow-pill-txt ${isRunning ? 'is-data' : 'is-idle'}">${esc(shortText(`${tunnelProto} · ${tunnelLat}`, 15))}</text>
+
+      <rect x="26" y="50" width="170" height="68" rx="10" class="et-flow-node" />
+      <text x="38" y="72" class="et-flow-node-title">浏览器 / Web 控制台</text>
+      <text x="38" y="90" class="et-flow-node-mono">本地页面</text>
+      <text x="38" y="106" class="et-flow-node-sub">HTTP · 仅限本机</text>
+
+      <rect x="236" y="50" width="190" height="68" rx="10" class="et-flow-node is-ctrl" />
+      <circle cx="412" cy="66" r="4" class="et-flow-status is-ok" />
+      <text x="248" y="72" class="et-flow-node-title">本机 etdeck</text>
+      <text x="248" y="90" class="et-flow-node-mono">${esc(shortText(etdeckAddr, 22))}</text>
+      <text x="248" y="106" class="et-flow-node-sub">本地管家 · 30s 配置同步</text>
+
+      <rect x="26" y="158" width="170" height="70" rx="10" class="et-flow-node${isRunning ? ' is-data' : ''}" />
+      <text x="38" y="180" class="et-flow-node-title">${esc(entryTitle)}</text>
+      <text x="38" y="198" class="et-flow-node-mono">${esc(shortText(entrySub, 21))}</text>
+      <text x="38" y="215" class="et-flow-node-sub">${noTunEnabled ? '应用经此访问内网' : '全网虚拟网卡入口'}</text>
+
+      <rect x="236" y="158" width="190" height="70" rx="10" class="et-flow-node${isRunning ? ' is-data' : ''}" />
+      <circle cx="412" cy="174" r="4" class="et-flow-status ${isRunning ? 'is-ok' : 'is-idle'}" />
+      <text x="248" y="180" class="et-flow-node-title">本机 easytier-core</text>
+      <text x="248" y="198" class="et-flow-node-mono">${esc(shortText(localVip, 22))}</text>
+      <text x="248" y="215" class="et-flow-node-sub">${noTunEnabled ? 'No-TUN 用户态' : 'TUN 虚拟网卡'} · ${isRunning ? '运行中' : '未启动'}</text>
+
+      <rect x="26" y="272" width="400" height="126" rx="10" class="et-flow-node${isRunning ? ' is-data' : ''}" />
+      <circle cx="412" cy="290" r="4" class="et-flow-status ${isRunning ? (bypassEnabled ? 'is-ok' : 'is-warn') : 'is-idle'}" />
+      <text x="40" y="294" class="et-flow-node-title">${bypassEnabled ? '本机 etdeck 物理网卡绕过转发器（绕开代理 TUN）' : '系统默认出口路由（未开启 TUN 绕过）'}</text>
+      <text x="40" y="318" class="et-flow-node-mono">物理出口: ${esc(`${physIface} · ${physIp}`)}</text>
+      <text x="40" y="338" class="et-flow-node-mono">回环映射: ${esc(shortText(loopbackSummary, 40))}</text>
+      <text x="40" y="358" class="et-flow-node-mono">实时流量: ${esc(tunnelTraffic)}</text>
+      <text x="40" y="382" class="et-flow-node-sub">${bypassEnabled ? '绑定物理网卡源 IP 直出主路由表，开关系统 TUN 代理均不受影响' : '可在「本机接入与子网共享」中开启物理网卡绕过'}</text>
+
+      <rect x="494" y="50" width="198" height="68" rx="10" class="et-flow-node${isLoggedIn ? ' is-ctrl' : ''}" />
+      <circle cx="678" cy="66" r="4" class="et-flow-status ${isLoggedIn ? 'is-info' : 'is-idle'}" />
+      <text x="506" y="72" class="et-flow-node-title">远端 easytier-hub</text>
+      <text x="506" y="90" class="et-flow-node-mono">${esc(shortText(remoteHubAddr, 23))}</text>
+      <text x="506" y="106" class="et-flow-node-sub">HTTPS 账号与配置中心</text>
+
+      <rect x="728" y="50" width="164" height="68" rx="10" class="et-flow-node" />
+      <text x="740" y="72" class="et-flow-node-title">远端 RPC 管理口</text>
+      <text x="740" y="90" class="et-flow-node-mono">127.0.0.1:15888</text>
+      <text x="740" y="106" class="et-flow-node-sub">仅服务器本机查询</text>
+
+      <rect x="494" y="160" width="398" height="86" rx="10" class="et-flow-node${isRunning || remotePeers.length ? ' is-data' : ''}" />
+      <circle cx="878" cy="178" r="4" class="et-flow-status ${topo.remote?.serviceState === 'active' || remotePeers.length ? 'is-ok' : 'is-warn'}" />
+      <text x="508" y="182" class="et-flow-node-title">远端 easytier-server · ${esc(shortText(remoteServerName, 22))}</text>
+      <text x="508" y="204" class="et-flow-node-mono">${esc(`${remoteHost}${remotePorts}  ·  虚拟 IP ${remoteServerVip}`)}</text>
+      <text x="508" y="224" class="et-flow-node-mono">隧道: ${esc(tunnelProto)} · 延迟 ${esc(tunnelLat)} · 节点数 ${activePeers.length}</text>
+
+      ${peerCards}
+      ${extraPeers > 0 ? `<text x="892" y="412" text-anchor="end" class="et-flow-zone-sub">+ 另外 ${extraPeers} 个在线成员（见下方完整拓扑表）</text>` : ''}
+    </svg>
+  `;
 }
 
 async function refreshTopology() {
@@ -186,6 +420,7 @@ async function refreshTopology() {
       api(`/api/v1/servers/${item.server.id}/mesh/logs?lines=120`),
     ]);
     $('#local-logs').textContent = (logs.logs || []).join('\n') || '尚未启动本地 EasyTier 实例。';
+    renderFlowDiagram(item, topo);
     const peers = (topo.local?.peers?.length ? topo.local.peers : topo.remote?.topology?.peers) || [];
     const direct = peers.filter((p) => p.isDirectP2p).length;
     $('#stat-peers').textContent = String(peers.length);
@@ -283,12 +518,23 @@ $('#prefs-form').addEventListener('submit', async (e) => {
     return { proto: proto || 'tcp', bindAddr, dstAddr, comment: comment || '' };
   }).filter((x) => x.bindAddr && x.dstAddr);
   try {
-    await api(`/api/v1/servers/${item.server.id}/mesh/prefs`, {
+    const res = await api(`/api/v1/servers/${item.server.id}/mesh/prefs`, {
       method: 'PUT',
-      body: JSON.stringify({ localNoTun: e.target.localNoTun.checked, localProxyCidrs: cidrs, localPortForwards: forwards }),
+      body: JSON.stringify({
+        localNoTun: e.target.localNoTun.checked,
+        localBypassHostTun: e.target.localBypassHostTun.checked,
+        localSocks5Proxy: String(fd.get('localSocks5Proxy') || '').trim(),
+        localProxyCidrs: cidrs,
+        localPortForwards: forwards,
+      }),
     });
-    toast('已保存本机接入偏好');
+    if (res?.reloadError) {
+      toast(`偏好已保存，但热重载失败: ${res.reloadError}`, true);
+    } else {
+      toast(res?.reloaded ? '已保存偏好并热重载 EasyTier 内网连接' : '已保存本机接入偏好');
+    }
     await refreshServers();
+    if (res?.reloaded) setTimeout(refreshTopology, 1200);
   } catch (err) { toast(err.message, true); }
 });
 
@@ -424,6 +670,7 @@ async function loadAdminView() {
     f.enableKcpProxy.checked = Boolean(c.enableKcpProxy);
     f.enableQuicProxy.checked = Boolean(c.enableQuicProxy);
     f.serverNoTun.checked = Boolean(c.serverNoTun);
+    f.defaultClientNoTun.checked = Boolean(c.defaultClientNoTun);
     $('#raw-toml-editor').value = rawRes.content || '';
     renderAdminUsers(usersRes.users || []);
   } catch (err) { toast(err.message, true); }
@@ -485,6 +732,7 @@ $('#admin-config-form').addEventListener('submit', async (e) => {
         enableKcpProxy: f.enableKcpProxy.checked,
         enableQuicProxy: f.enableQuicProxy.checked,
         serverNoTun: f.serverNoTun.checked,
+        defaultClientNoTun: f.defaultClientNoTun.checked,
         restart: true,
       }),
     });
@@ -548,5 +796,19 @@ $('#btn-save-raw-toml').addEventListener('click', async () => {
     await loadAdminView();
   } catch (err) { toast(err.message, true); }
 });
+
+$('#btn-toggle-live-flow')?.addEventListener('click', () => {
+  state.liveFlow = !state.liveFlow;
+  const btn = $('#btn-toggle-live-flow');
+  btn.textContent = state.liveFlow ? '实时流转 3s · 开' : '实时流转 · 关';
+  btn.classList.toggle('wb-btn-primary', state.liveFlow);
+});
+
+setInterval(() => {
+  if (!state.liveFlow) return;
+  if (!$('#pane-mesh')?.classList.contains('is-active')) return;
+  if (!$('#mesh-sub-topo')?.classList.contains('is-active')) return;
+  if (currentItem()) refreshTopology();
+}, 3000);
 
 refreshServers().then(refreshTopology);

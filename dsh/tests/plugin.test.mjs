@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
@@ -15,13 +16,20 @@ function startMockUpstream() {
   const seen = [];
   return new Promise((resolve) => {
     const server = http.createServer((req, res) => {
-      seen.push({ url: req.url, method: req.method, headers: { ...req.headers } });
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      if (req.url === '/api/v1/health') {
-        res.end(JSON.stringify({ ok: true, data: { ok: true, service: 'wgq-easytier-etdeck', version: '0.1.0' } }));
-        return;
-      }
-      res.end(JSON.stringify({ ok: true, data: { echoed: req.url } }));
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        let body = null;
+        try { body = raw ? JSON.parse(raw) : null; } catch {}
+        seen.push({ url: req.url, method: req.method, headers: { ...req.headers }, body });
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        if (req.url === '/api/v1/health') {
+          res.end(JSON.stringify({ ok: true, data: { ok: true, service: 'wgq-easytier-etdeck', version: '0.1.0' } }));
+          return;
+        }
+        res.end(JSON.stringify({ ok: true, data: { echoed: req.url, body } }));
+      });
     });
     server.listen(0, '127.0.0.1', () => {
       const { port } = server.address();
@@ -34,12 +42,17 @@ function startMockUpstream() {
   });
 }
 
-function invokeHandler(handler, { method = 'GET', url, headers = {} }) {
+function invokeHandler(handler, { method = 'GET', url, headers = {}, body = null }) {
   return new Promise((resolve) => {
     const server = http.createServer((req, res) => handler(req, res));
     server.listen(0, '127.0.0.1', () => {
       const { port } = server.address();
-      const req = http.request({ hostname: '127.0.0.1', port, path: url, method, headers }, (res) => {
+      const payload = body == null ? null : (typeof body === 'string' ? body : JSON.stringify(body));
+      const reqHeaders = { ...headers };
+      if (payload != null && !reqHeaders['content-type'] && !reqHeaders['Content-Type']) {
+        reqHeaders['Content-Type'] = 'application/json';
+      }
+      const req = http.request({ hostname: '127.0.0.1', port, path: url, method, headers: reqHeaders }, (res) => {
         const chunks = [];
         res.on('data', (c) => chunks.push(c));
         res.on('end', () => {
@@ -47,6 +60,7 @@ function invokeHandler(handler, { method = 'GET', url, headers = {} }) {
           server.close(() => resolve({ status: res.statusCode, body: JSON.parse(text) }));
         });
       });
+      if (payload != null) req.write(payload);
       req.end();
     });
   });
@@ -163,4 +177,165 @@ test('dsh/client.js registers bundle console, detail badge, and detail actions s
     'plugins.detail.actions',
   ]);
   assert.ok(registered.every((r) => r.hasComponent));
+});
+
+test('EtdeckBridge optional wgqAuth injection: exposes authHub in /meta and injects both SSH & Account+Password credentials cleanly', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'etdeck-auth-inject-'));
+  const keyFile = path.join(tmpDir, 'id_ed25519_test');
+  fs.writeFileSync(keyFile, '-----BEGIN OPENSSH PRIVATE KEY-----\nTEST_FILE_KEY_PEM\n-----END OPENSSH PRIVATE KEY-----\n', { mode: 0o600 });
+
+  const upstream = await startMockUpstream();
+  let unlocked = true;
+  let provideAuth = true;
+  const mockAuth = {
+    version: 1,
+    getStatus: () => ({ version: 1, state: unlocked ? 'unlocked' : 'locked', unlocked, expiresAt: unlocked ? Date.now() + 60000 : null }),
+    listSshHosts: (q) => {
+      assert.equal(q.consumer, 'dsh-etdeck');
+      return [
+        { id: 's-pem', name: 'Prod PEM', host: '203.0.113.50', port: 2222, user: 'ubuntu', authMethods: ['key'], isDefault: true },
+        { id: 's-file', name: 'File Key Box', host: '203.0.113.51', port: 22, user: 'root', authMethods: ['keyPath'] },
+      ];
+    },
+    listAccounts: (q) => {
+      assert.equal(q.consumer, 'dsh-etdeck');
+      assert.equal(q.service, 'easytier');
+      return [
+        { id: 'a-et', name: 'EasyTier Prod', service: 'easytier', endpoint: '203.0.113.50:18500', username: 'etadmin', matchTier: 'exact-service' },
+        { id: 'a-gen', name: 'Generic Ops', service: 'generic', endpoint: '', username: 'opsuser', matchTier: 'generic-compatible' },
+      ];
+    },
+    resolveSshHost: async (id, meta) => {
+      assert.equal(meta.consumer, 'dsh-etdeck');
+      assert.equal(meta.origin, 'ui');
+      if (!unlocked) throw Object.assign(new Error('凭据中心已锁定'), { statusCode: 423, code: 'AUTH_LOCKED' });
+      if (id === 's-pem') {
+        return {
+          id, host: '203.0.113.50', port: 2222, user: 'ubuntu',
+          privateKey: '-----BEGIN KEY-----\nPEM_INLINE\n-----END KEY-----',
+          passphrase: 'pem-passphrase',
+          sudoPassword: 'vault-sudo-pass',
+          insecureIgnoreHostKey: true,
+        };
+      }
+      return { id, host: '203.0.113.51', port: 22, user: 'root', keyPath: keyFile, password: 'ssh-pw-fallback' };
+    },
+    resolveAccount: async (id, meta) => {
+      assert.equal(meta.consumer, 'dsh-etdeck');
+      assert.equal(meta.origin, 'ui');
+      if (!unlocked) throw Object.assign(new Error('凭据中心已锁定'), { statusCode: 423, code: 'AUTH_LOCKED' });
+      if (id === 'a-et') {
+        return { id, name: 'EasyTier Prod', service: 'easytier', endpoint: '203.0.113.50:18500', username: 'etadmin', password: 'et-secret-password' };
+      }
+      return { id, name: 'Generic Ops', service: 'generic', endpoint: '', username: 'opsuser', password: 'gen-secret-password' };
+    },
+  };
+
+  const ctx = {
+    get(svc) {
+      if (svc === 'wgqAuth') return provideAuth ? mockAuth : undefined;
+      return null;
+    },
+  };
+
+  try {
+    const bridge = new EtdeckBridge(ctx, { targetUrl: upstream.url });
+
+    // 1. /meta exposes unlocked authHub with SSH + Account lists and zero secrets
+    const meta1 = await invokeHandler((req, res) => bridge.handleHttp(req, res), { url: `${API_PREFIX}/meta` });
+    assert.equal(meta1.status, 200);
+    assert.equal(meta1.body.data.authHub.available, true);
+    assert.equal(meta1.body.data.authHub.unlocked, true);
+    assert.equal(meta1.body.data.authHub.sshHosts.length, 2);
+    assert.equal(meta1.body.data.authHub.accounts.length, 2);
+
+    // 2. Deploy server with sshProfileId + adminAccountProfileId injects both SSH and initial admin
+    const deployRes = await invokeHandler((req, res) => bridge.handleHttp(req, res), {
+      method: 'POST',
+      url: `${API_PREFIX}/api/v1/deploy/server`,
+      headers: { cookie: 'dsh_session=strip-me', authorization: 'Bearer strip-me' },
+      body: { sshProfileId: 's-pem', adminAccountProfileId: 'a-et', hubPort: 18500 },
+    });
+    assert.equal(deployRes.status, 200);
+    const deployReq = upstream.seen[upstream.seen.length - 1];
+    assert.equal(deployReq.headers.cookie, undefined);
+    assert.equal(deployReq.headers.authorization, undefined);
+    assert.equal(deployReq.body.sshProfileId, undefined);
+    assert.equal(deployReq.body.adminAccountProfileId, undefined);
+    assert.equal(deployReq.body.host, '203.0.113.50');
+    assert.equal(deployReq.body.sshPort, 2222);
+    assert.equal(deployReq.body.sshUser, 'ubuntu');
+    assert.match(deployReq.body.sshKey, /PEM_INLINE/);
+    assert.equal(deployReq.body.sshKeyPass, 'pem-passphrase');
+    assert.equal(deployReq.body.sudoPassword, 'vault-sudo-pass');
+    assert.equal(deployReq.body.sshInsecure, true);
+    assert.equal(deployReq.body.adminUser, 'etadmin');
+    assert.equal(deployReq.body.adminPass, 'et-secret-password');
+
+    // 3. Scan with keyPath-backed SSH profile reads PEM file on Host side
+    const scanRes = await invokeHandler((req, res) => bridge.handleHttp(req, res), {
+      method: 'POST',
+      url: `${API_PREFIX}/api/v1/deploy/scan`,
+      body: { sshProfileId: 's-file' },
+    });
+    assert.equal(scanRes.status, 200);
+    const scanReq = upstream.seen[upstream.seen.length - 1];
+    assert.match(scanReq.body.sshKey, /TEST_FILE_KEY_PEM/);
+    assert.equal(scanReq.body.sshPassword, 'ssh-pw-fallback');
+
+    // 4. Register admin via SSH injects both sshProfileId and accountProfileId
+    const regRes = await invokeHandler((req, res) => bridge.handleHttp(req, res), {
+      method: 'POST',
+      url: `${API_PREFIX}/api/v1/deploy/register-admin`,
+      body: { sshProfileId: 's-pem', accountProfileId: 'a-gen', role: 'admin', autoLogin: true },
+    });
+    assert.equal(regRes.status, 200);
+    const regReq = upstream.seen[upstream.seen.length - 1];
+    assert.equal(regReq.body.sshProfileId, undefined);
+    assert.equal(regReq.body.accountProfileId, undefined);
+    assert.equal(regReq.body.host, '203.0.113.50');
+    assert.equal(regReq.body.username, 'opsuser');
+    assert.equal(regReq.body.password, 'gen-secret-password');
+
+    // 5. Server login with accountProfileId (with endpoint) injects endpoint, host, hubPort, username, password, name
+    const loginRes = await invokeHandler((req, res) => bridge.handleHttp(req, res), {
+      method: 'POST',
+      url: `${API_PREFIX}/api/v1/servers/login`,
+      body: { accountProfileId: 'a-et', endpoint: '', name: '' },
+    });
+    assert.equal(loginRes.status, 200);
+    const loginReq = upstream.seen[upstream.seen.length - 1];
+    assert.equal(loginReq.body.accountProfileId, undefined);
+    assert.equal(loginReq.body.endpoint, '203.0.113.50:18500');
+    assert.equal(loginReq.body.host, '203.0.113.50');
+    assert.equal(loginReq.body.hubPort, 18500);
+    assert.equal(loginReq.body.name, 'EasyTier Prod');
+    assert.equal(loginReq.body.username, 'etadmin');
+    assert.equal(loginReq.body.password, 'et-secret-password');
+
+    // 6. Locked vault propagates 423 AUTH_LOCKED cleanly
+    unlocked = false;
+    const lockedRes = await invokeHandler((req, res) => bridge.handleHttp(req, res), {
+      method: 'POST',
+      url: `${API_PREFIX}/api/v1/servers/login`,
+      body: { accountProfileId: 'a-et' },
+    });
+    assert.equal(lockedRes.status, 423);
+    assert.equal(lockedRes.body.code, 'AUTH_LOCKED');
+
+    // 7. Unavailable wgqAuth returns available:false in /meta and 503 on profile injection
+    provideAuth = false;
+    const meta2 = await invokeHandler((req, res) => bridge.handleHttp(req, res), { url: `${API_PREFIX}/meta` });
+    assert.equal(meta2.body.data.authHub.available, false);
+    const unavailRes = await invokeHandler((req, res) => bridge.handleHttp(req, res), {
+      method: 'POST',
+      url: `${API_PREFIX}/api/v1/deploy/scan`,
+      body: { sshProfileId: 's-pem' },
+    });
+    assert.equal(unavailRes.status, 503);
+    assert.equal(unavailRes.body.code, 'AUTH_UNAVAILABLE');
+  } finally {
+    await upstream.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

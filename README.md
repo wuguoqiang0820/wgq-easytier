@@ -71,4 +71,4 @@ dsh plugin --profile web add link:/home/wuguoqiang/orca/projects/wgq-easytier
 重启 `dsh --profile web` 后，在插件管理进入 **「EasyTier 内网共享 (ETDeck)」** 即可直接管理：
 - **零启动拖累**：DSH 启动时不拉起子进程，且 DSH 重启/关闭**不会断开**后台独立运行的 `etdeck serve` 与 EasyTier 内网隧道；可在插件内一键「后台启动独立服务」或「安装为 systemd 常驻服务」。
 - **视觉与响应式统一**：严格遵循 `@wgq/workbench-ui`（自动桥接 DSH `--dsw-alias-*` 亮暗双主题、4 格运行总览条、分段胶囊导航、表头吸顶滚动表、深色终端框与 PC 居中弹窗 / 手机 Bottom Sheet），并通过 `npm run lint:ui` 机械校验。
-- **鉴权彻底隔离**：代理层强制剥离 DSH 的 `Cookie`、`Authorization` 与 `X-DSH-*` 头，**绝不复用 DSH 登录**；所有远程服务器均使用独立 EasyTier 账号登录，且管理员仅限 SSH 注册。
+- **鉴权彻底隔离 & 凭据中心注入**：代理层强制剥离 DSH 的 `Cookie`、`Authorization` 与 `X-DSH-*` 头，**绝不复用 DSH 登录**；同时可选解耦对接 `@wgq/dsh-auth` 凭据中心（`wgqAuth` v1），支持在服务端安全注入 **SSH 主机凭据**（部署/探查/卸载/SSH 注册管理员）与 **账号密码凭据**（独立登录与初始管理员注册），浏览器全程零明文。

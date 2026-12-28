@@ -8,11 +8,13 @@ import (
 	"errors"
 	"io/fs"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 
 	"wgq-easytier/internal/app"
 	"wgq-easytier/internal/deploy"
+	"wgq-easytier/internal/easytier"
 	"wgq-easytier/internal/hub"
 	"wgq-easytier/internal/store"
 )
@@ -295,7 +297,18 @@ func (s *Server) handleMeshPrefs(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	writeOK(w, map[string]any{"server": pub})
+	reloaded := false
+	runner := s.app.Manager.Status(id)
+	if runner.Running {
+		if nextSt, _, jErr := s.app.JoinMesh(r.Context(), id); jErr == nil {
+			runner = nextSt
+			reloaded = true
+		} else {
+			writeOK(w, map[string]any{"server": pub, "runner": runner, "reloaded": false, "reloadError": jErr.Error()})
+			return
+		}
+	}
+	writeOK(w, map[string]any{"server": pub, "runner": runner, "reloaded": reloaded})
 }
 
 func (s *Server) handleMeshTopology(w http.ResponseWriter, r *http.Request) {
@@ -311,11 +324,33 @@ func (s *Server) handleMeshTopology(w http.ResponseWriter, r *http.Request) {
 			remoteErr = err.Error()
 		}
 	}
+
+	hostName, _ := os.Hostname()
+	physIP := localStatus.BypassSourceIP
+	physIface := localStatus.BypassInterface
+	if physIP == "" {
+		if info, err := easytier.DetectPhysicalOutboundIPv4(); err == nil {
+			physIP = info.IP.String()
+			physIface = info.Interface
+		}
+	}
+	etdeckAddr := strings.TrimSpace(r.Host)
+	if etdeckAddr == "" {
+		etdeckAddr = "127.0.0.1:18510"
+	}
+
 	writeOK(w, map[string]any{
 		"runner": localStatus,
 		"local":  localTopo,
 		"remote": remoteTopo,
-		"error":  remoteErr,
+		"host": map[string]any{
+			"hostname":          hostName,
+			"etdeckAddr":        etdeckAddr,
+			"physicalIp":        physIP,
+			"physicalInterface": physIface,
+			"bypassMappings":    localStatus.BypassMappings,
+		},
+		"error": remoteErr,
 	})
 }
 

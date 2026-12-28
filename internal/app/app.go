@@ -192,6 +192,10 @@ func (a *App) LoginServer(ctx context.Context, req LoginRequest) (store.PublicSe
 	if name == "" {
 		name = host
 	}
+	defaultSocks5 := ""
+	if authRes.Profile.DefaultClientNoTun {
+		defaultSocks5 = "socks5://127.0.0.1:10880"
+	}
 	saved, err := a.Store.UpsertServer(store.ServerRecord{
 		Name:               name,
 		Host:               host,
@@ -204,6 +208,8 @@ func (a *App) LoginServer(ctx context.Context, req LoginRequest) (store.PublicSe
 		AssignedIPv4:       authRes.User.AssignedIPv4,
 		NetworkName:        authRes.Profile.NetworkName,
 		LocalNoTun:         authRes.Profile.DefaultClientNoTun,
+		LocalSocks5Proxy:   defaultSocks5,
+		LocalBypassHostTun: true,
 	})
 	if err != nil {
 		return store.PublicServer{}, hub.MeshProfile{}, err
@@ -309,6 +315,8 @@ func (a *App) startWithProfile(ctx context.Context, srv store.ServerRecord, prof
 		ProxyCIDRs:      proxyCIDRs,
 		PortForwards:    srv.LocalPortForwards,
 		NoTun:           srv.LocalNoTun,
+		Socks5Proxy:     srv.LocalSocks5Proxy,
+		BypassHostTun:   srv.LocalBypassHostTun,
 		EnableKCPProxy:  prof.EnableKCPProxy,
 		EnableQUICProxy: prof.EnableQUICProxy,
 	}
@@ -320,10 +328,12 @@ func (a *App) LeaveMesh(serverID string) error {
 }
 
 type LocalMeshPrefs struct {
-	LocalNoTun        *bool                  `json:"localNoTun,omitempty"`
-	LocalProxyCIDRs   []string               `json:"localProxyCidrs,omitempty"`
-	LocalPortForwards []easytier.PortForward `json:"localPortForwards,omitempty"`
-	AutoJoin          *bool                  `json:"autoJoin,omitempty"`
+	LocalNoTun         *bool                  `json:"localNoTun,omitempty"`
+	LocalSocks5Proxy   *string                `json:"localSocks5Proxy,omitempty"`
+	LocalBypassHostTun *bool                  `json:"localBypassHostTun,omitempty"`
+	LocalProxyCIDRs    []string               `json:"localProxyCidrs,omitempty"`
+	LocalPortForwards  []easytier.PortForward `json:"localPortForwards,omitempty"`
+	AutoJoin           *bool                  `json:"autoJoin,omitempty"`
 }
 
 func (a *App) UpdateLocalMeshPrefs(serverID string, prefs LocalMeshPrefs) (store.PublicServer, error) {
@@ -334,9 +344,23 @@ func (a *App) UpdateLocalMeshPrefs(serverID string, prefs LocalMeshPrefs) (store
 			}
 		}
 	}
+	var normalizedSocks5 *string
+	if prefs.LocalSocks5Proxy != nil {
+		norm, err := easytier.NormalizeSocks5Proxy(*prefs.LocalSocks5Proxy)
+		if err != nil {
+			return store.PublicServer{}, err
+		}
+		normalizedSocks5 = &norm
+	}
 	saved, err := a.Store.UpdateServer(serverID, func(r *store.ServerRecord) error {
 		if prefs.LocalNoTun != nil {
 			r.LocalNoTun = *prefs.LocalNoTun
+		}
+		if normalizedSocks5 != nil {
+			r.LocalSocks5Proxy = *normalizedSocks5
+		}
+		if prefs.LocalBypassHostTun != nil {
+			r.LocalBypassHostTun = *prefs.LocalBypassHostTun
 		}
 		if prefs.LocalProxyCIDRs != nil {
 			r.LocalProxyCIDRs = prefs.LocalProxyCIDRs

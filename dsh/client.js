@@ -263,8 +263,64 @@ window.__ModuleLoader__.load({
       );
     }
 
-    // ---------- Independent Login Modal (NEVER reuses DSH login) ----------
-    function LoginModal({ onClose, onSuccess }) {
+    // ---------- Optional Decoupled @wgq/dsh-auth Pickers ----------
+    function AuthHubSshPicker({ authHub, value, onChange, onRefresh }) {
+      if (!authHub || !authHub.available) return null;
+      const hosts = Array.isArray(authHub.sshHosts) ? authHub.sshHosts : [];
+      const selected = hosts.find((x) => x.id === value) || null;
+      return h('div', { className: 'et-subcard et-stack' },
+        h('div', { className: 'et-row et-between' },
+          h('span', { className: 'et-label' }, '从凭据中心选择 SSH 云服务器（支持多台切换 · 浏览器零明文）'),
+          onRefresh ? h('button', { type: 'button', className: 'et-btn et-btn-ghost et-btn-xs', onClick: onRefresh }, '刷新') : null,
+        ),
+        authHub.unlocked
+          ? h('div', { className: 'et-stack' },
+              h('select', { className: 'et-select', value: value || '', onChange: (e) => onChange(e.target.value) },
+                h('option', { value: '' }, '手动填写 SSH 连接信息'),
+                hosts.map((item) => h('option', { key: item.id, value: item.id },
+                  `${item.name} (${item.user}@${item.host}:${item.port})${item.isDefault ? ' ★默认' : ''}${item.authMethods && item.authMethods.length ? ` · ${item.authMethods.join('/')}` : ''}`,
+                )),
+              ),
+              selected
+                ? h('div', { className: 'et-muted et-mono et-xs' },
+                    `已选主机：${selected.name} (${selected.user}@${selected.host}:${selected.port}) · 密码/私钥将在服务端安全注入`,
+                  )
+                : (hosts.length === 0 ? h('div', { className: 'et-muted et-xs' }, '凭据中心已解锁，但尚未录入 SSH 服务器。') : null),
+            )
+          : h('div', { className: 'et-muted et-xs' }, '已检测到凭据中心（当前未解锁）：请先在左侧「凭据中心」解锁后点击刷新，或在下方手动填写。'),
+      );
+    }
+
+    function AuthHubAccountPicker({ authHub, value, onChange, onRefresh, title, manualLabel }) {
+      if (!authHub || !authHub.available) return null;
+      const accounts = Array.isArray(authHub.accounts) ? authHub.accounts : [];
+      const selected = accounts.find((x) => x.id === value) || null;
+      return h('div', { className: 'et-subcard et-stack' },
+        h('div', { className: 'et-row et-between' },
+          h('span', { className: 'et-label' }, title || '从凭据中心选择登录账号（专属 / 通用满足字段均可选用）'),
+          onRefresh ? h('button', { type: 'button', className: 'et-btn et-btn-ghost et-btn-xs', onClick: onRefresh }, '刷新') : null,
+        ),
+        authHub.unlocked
+          ? h('div', { className: 'et-stack' },
+              h('select', { className: 'et-select', value: value || '', onChange: (e) => onChange(e.target.value) },
+                h('option', { value: '' }, manualLabel || '手动输入用户名与密码'),
+                accounts.map((a) => h('option', { key: a.id, value: a.id },
+                  `${a.matchTier === 'exact-service' ? '[专属] ' : '[通用可用] '}${a.name} (${a.username}${a.endpoint ? ` @ ${a.endpoint}` : ''})${a.isDefault ? ' ★默认' : ''}`,
+                )),
+              ),
+              selected
+                ? h('div', { className: 'et-muted et-mono et-xs' },
+                    `将由凭据中心在服务端安全注入：${selected.username}${selected.endpoint ? ` @ ${selected.endpoint}` : ''}（浏览器不接触明文密码）`,
+                  )
+                : (accounts.length === 0 ? h('div', { className: 'et-muted et-xs' }, '凭据中心暂无包含用户名与密码的可用账号。') : null),
+            )
+          : h('div', { className: 'et-muted et-xs' }, '已检测到凭据中心（当前未解锁）：请先在左侧「凭据中心」解锁后点击刷新，或在下方手动填写。'),
+      );
+    }
+
+    // ---------- Independent Login Modal (NEVER reuses DSH login; supports @wgq/dsh-auth account injection) ----------
+    function LoginModal({ authHub, onRefreshAuth, onClose, onSuccess }) {
+      const [accountProfileId, setAccountProfileId] = useState('');
       const [endpoint, setEndpoint] = useState('');
       const [username, setUsername] = useState('');
       const [password, setPassword] = useState('');
@@ -272,14 +328,26 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = useState(false);
       const [err, setErr] = useState('');
 
+      const selectedAccount = authHub?.unlocked
+        ? (authHub.accounts || []).find((a) => a.id === accountProfileId) || null
+        : null;
+      const accountSuppliesEndpoint = Boolean(selectedAccount && selectedAccount.endpoint);
+
       const submit = async (e) => {
         e.preventDefault();
         setBusy(true);
         setErr('');
         try {
+          const body = selectedAccount
+            ? {
+                accountProfileId: selectedAccount.id,
+                endpoint: accountSuppliesEndpoint ? endpoint.trim() : endpoint.trim(),
+                name: name.trim(),
+              }
+            : { endpoint: endpoint.trim(), username: username.trim(), password, name: name.trim() };
           const data = await apiFetch(`${API}/servers/login`, {
             method: 'POST',
-            body: { endpoint, username, password, name },
+            body,
           });
           shared.selectedId = data.server.id;
           showToast(`独立账号 ${data.server.username} 登录成功（${data.server.role === 'admin' ? '管理员' : '成员'}）`);
@@ -296,20 +364,27 @@ window.__ModuleLoader__.load({
 
       return h(Modal, {
         title: '独立账号登录远程 EasyTier 服务器',
-        subtitle: '完全独立于 DSH 登录态，不复用 DSH 账号。首次连接自动校验并锁定 TLS 指纹 (TOFU)。',
+        subtitle: '完全独立于 DSH 登录态，不复用 DSH 账号；支持从凭据中心 (@wgq/dsh-auth) 服务端安全注入账密。',
         onClose,
         footer: [
           h('button', { key: 'c', type: 'button', className: 'et-btn', onClick: onClose }, '取消'),
-          h('button', { key: 's', type: 'submit', form: 'dshEtdeckLoginForm', className: 'et-btn et-btn-primary', disabled: busy }, busy ? '登录中...' : '登录并接入'),
+          h('button', { key: 's', type: 'submit', form: 'dshEtdeckLoginForm', className: 'et-btn et-btn-primary', disabled: busy },
+            busy ? '登录中...' : (selectedAccount ? '使用所选凭据登录' : '登录并接入')),
         ],
       },
         err ? h('div', { className: 'et-alert et-alert-err' }, err) : null,
-        h('form', { id: 'dshEtdeckLoginForm', onSubmit: submit },
-          h('div', { className: 'et-field' },
+        h('form', { id: 'dshEtdeckLoginForm', className: 'et-stack', onSubmit: submit },
+          h(AuthHubAccountPicker, {
+            authHub,
+            value: accountProfileId,
+            onChange: setAccountProfileId,
+            onRefresh: onRefreshAuth,
+          }),
+          !accountSuppliesEndpoint ? h('div', { className: 'et-field' },
             h('label', { className: 'et-label' }, '远程 Hub 地址（支持 host 或 host:18500）'),
             h('input', { className: 'et-input et-mono', required: true, placeholder: '例如 1.2.3.4:18500', value: endpoint, onChange: (e) => setEndpoint(e.target.value) }),
-          ),
-          h('div', { className: 'et-grid-2' },
+          ) : null,
+          !selectedAccount ? h('div', { className: 'et-grid-2' },
             h('div', { className: 'et-field' },
               h('label', { className: 'et-label' }, 'EasyTier 独立账号'),
               h('input', { className: 'et-input', required: true, placeholder: 'admin 或成员用户名', value: username, onChange: (e) => setUsername(e.target.value) }),
@@ -318,10 +393,284 @@ window.__ModuleLoader__.load({
               h('label', { className: 'et-label' }, '密码'),
               h('input', { className: 'et-input', type: 'password', required: true, placeholder: '账号密码', value: password, onChange: (e) => setPassword(e.target.value) }),
             ),
-          ),
+          ) : null,
           h('div', { className: 'et-field' },
             h('label', { className: 'et-label' }, '服务器备注名（可选）'),
-            h('input', { className: 'et-input', placeholder: '例如 总部中继 / 居家办公内网', value: name, onChange: (e) => setName(e.target.value) }),
+            h('input', {
+              className: 'et-input',
+              placeholder: selectedAccount ? `留空使用「${selectedAccount.name}」` : '例如 总部中继 / 居家办公内网',
+              value: name,
+              onChange: (e) => setName(e.target.value),
+            }),
+          ),
+        ),
+      );
+    }
+
+    function formatBytes(n) {
+      const v = Number(n || 0);
+      if (!Number.isFinite(v) || v <= 0) return '0 B';
+      if (v < 1024) return `${v} B`;
+      if (v < 1024 * 1024) return `${(v / 1024).toFixed(1)} KB`;
+      if (v < 1024 * 1024 * 1024) return `${(v / (1024 * 1024)).toFixed(2)} MB`;
+      return `${(v / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+    }
+
+    function shortText(s, max = 24) {
+      const str = String(s ?? '');
+      return str.length > max ? `${str.slice(0, max - 1)}…` : str;
+    }
+
+    function extractRemotePorts(topo, bypassMappings) {
+      const ports = new Set();
+      (bypassMappings || []).forEach((m) => {
+        const idx = String(m.remoteAddr || '').lastIndexOf(':');
+        if (idx > 0) ports.add(String(m.remoteAddr).slice(idx + 1));
+      });
+      const listeners = topo?.remote?.topology?.node?.listeners || [];
+      listeners.forEach((l) => {
+        const m = String(l).match(/^(?:tcp|udp|ws|wss):\/\/[^/]+:(\d+)/i);
+        if (m) ports.add(m[1]);
+      });
+      return ports.size ? Array.from(ports).map((p) => `:${p}`).join(' / ') : ':11010';
+    }
+
+    function MeshFlowDiagram({ server, runner, topo, livePoll, onToggleLive }) {
+      const host = topo?.host || {};
+      const localPeers = topo?.local?.peers || [];
+      const remotePeers = topo?.remote?.topology?.peers || [];
+      const localNode = localPeers.find((p) => String(p.cost || '').toLowerCase() === 'local');
+      const remoteNodeInfo = topo?.remote?.topology?.node || {};
+      const remoteLocalPeer = remotePeers.find((p) => String(p.cost || '').toLowerCase() === 'local');
+
+      const hostName = host.hostname || localNode?.hostname || '本机设备';
+      const etdeckAddr = host.etdeckAddr || '127.0.0.1:18510';
+      const physIp = runner?.bypassSourceIp || host.physicalIp || '自动探测中';
+      const physIface = runner?.bypassInterface || host.physicalInterface || '物理网卡';
+      const localVip = localNode?.ipv4 || server.assignedIpv4 || (runner?.running ? 'DHCP 分配中' : '未加入');
+
+      const bypassMappings = (runner?.bypassMappings && runner.bypassMappings.length ? runner.bypassMappings : host.bypassMappings) || [];
+      const totalBypassTx = bypassMappings.reduce((acc, m) => acc + Number(m.txBytes || 0), 0);
+      const totalBypassRx = bypassMappings.reduce((acc, m) => acc + Number(m.rxBytes || 0), 0);
+      const loopbackSummary = bypassMappings.length
+        ? bypassMappings.map((m) => `${m.scheme}:${String(m.localAddr || '').split(':').pop()}`).join(' · ')
+        : (runner?.bypassHostTun ? '127.0.0.1:动态端口' : '待加入后分配');
+
+      const remoteHost = server.host || '-';
+      const remoteHubAddr = `${remoteHost}:${server.hubPort || 18500}`;
+      const remoteServerName = remoteNodeInfo.hostname || remoteLocalPeer?.hostname || server.name || remoteHost;
+      const remoteServerVip = remoteLocalPeer?.ipv4 || topo?.remote?.serverIpv4 || '-';
+      const remotePorts = extractRemotePorts(topo, bypassMappings);
+
+      const activePeers = localPeers.length ? localPeers : remotePeers;
+      const relayPeer = localPeers.find((p) =>
+        p.hostname === remoteServerName || (remoteServerVip && p.ipv4 && remoteServerVip.startsWith(p.ipv4)),
+      );
+      const otherPeers = activePeers.filter((p) => {
+        const isSelf = String(p.cost || '').toLowerCase() === 'local'
+          || (localNode && p.hostname === localNode.hostname);
+        const isServer = p.hostname === remoteServerName
+          || (remoteServerVip && p.ipv4 && remoteServerVip.startsWith(p.ipv4));
+        return !isSelf && !isServer;
+      });
+      const shownPeers = otherPeers.slice(0, 3);
+      const extraPeers = Math.max(0, otherPeers.length - shownPeers.length);
+
+      const isLoggedIn = Boolean(server.loggedIn);
+      const isRunning = Boolean(runner?.running);
+      const bypassEnabled = Boolean(runner?.running ? runner?.bypassHostTun : server.localBypassHostTun);
+      const noTunEnabled = Boolean(runner?.running ? runner?.noTun : server.localNoTun);
+      const socks5Addr = (runner?.running ? runner?.socks5Proxy : server.localSocks5Proxy) || '';
+      const forwardsCount = (server.localPortForwards || []).length;
+
+      const entryTitle = noTunEnabled
+        ? (socks5Addr ? 'SOCKS5 内网入口' : (forwardsCount ? `端口转发 (${forwardsCount} 条)` : 'No-TUN 入口'))
+        : '虚拟网卡 TUN';
+      const entrySub = noTunEnabled
+        ? (socks5Addr ? socks5Addr.replace(/^socks5:\/\//i, '') : (forwardsCount ? '127.0.0.1 映射端口' : '未配 SOCKS5/转发'))
+        : (localVip || 'DHCP 自动');
+
+      const tunnelProto = relayPeer?.tunnelProto || (bypassMappings.length ? bypassMappings.map((m) => m.scheme).join(',') : 'tcp/udp');
+      const tunnelLat = relayPeer?.latencyMs && relayPeer.latencyMs !== '-' ? `${relayPeer.latencyMs} ms` : (isRunning ? '协商中' : '未连接');
+      const tunnelTraffic = bypassMappings.length
+        ? `↑${formatBytes(totalBypassTx)} / ↓${formatBytes(totalBypassRx)}`
+        : (relayPeer ? `↓${relayPeer.rxBytes || '0'} / ↑${relayPeer.txBytes || '0'}` : '待连接');
+
+      const flowEdge = (id, d, cls, active, dur = '2.4s', bidirectional = false) => {
+        const elems = [
+          h('path', { key: `${id}-base`, id, d, className: `et-flow-path ${cls}${active ? ' is-live' : ' is-idle'}` }),
+        ];
+        if (active) {
+          elems.push(
+            h('circle', { key: `${id}-p1`, r: 3.4, className: `et-flow-orb ${cls}` },
+              h('animateMotion', { dur, repeatCount: 'indefinite', path: d }),
+            ),
+          );
+          if (bidirectional) {
+            elems.push(
+              h('circle', { key: `${id}-p2`, r: 3.0, className: `et-flow-orb ${cls}` },
+                h('animateMotion', { dur, begin: '1.1s', repeatCount: 'indefinite', keyPoints: '1;0', keyTimes: '0;1', calcMode: 'linear', path: d }),
+              ),
+            );
+          }
+        }
+        return elems;
+      };
+
+      const peerBoxWidth = shownPeers.length <= 1 ? 376 : (shownPeers.length === 2 ? 182 : 120);
+      const peerGap = 12;
+
+      return h('div', { className: 'et-flow-card' },
+        h('div', { className: 'et-flow-head' },
+          h('div', { className: 'et-row' },
+            h('span', { className: `et-dot ${isRunning ? 'is-ok is-pulse' : (isLoggedIn ? 'is-info' : 'is-subtle')}` }),
+            h('span', { className: 'et-strong' }, '实时架构与数据流转拓扑'),
+            h('span', { className: 'et-badge et-badge-subtle et-mono' }, `${physIface} · ${physIp}`),
+          ),
+          h('div', { className: 'et-row et-xs' },
+            h('span', { className: 'et-flow-legend' }, h('i', { className: 'et-dot-sm is-info' }), '控制面'),
+            h('span', { className: 'et-flow-legend' }, h('i', { className: 'et-dot-sm is-ok' }), '数据面直连'),
+            h('span', { className: 'et-flow-legend' }, h('i', { className: 'et-dot-sm is-warn' }), '中转链路'),
+            h('button', {
+              type: 'button',
+              className: `et-btn et-btn-xs${livePoll ? ' et-btn-primary' : ''}`,
+              onClick: onToggleLive,
+            }, livePoll ? '实时流转 3s · 开' : '实时流转 · 关'),
+          ),
+        ),
+
+        h('div', { className: 'et-flow-canvas-wrap' },
+          h('svg', { className: 'et-flow-svg', viewBox: '0 0 920 432', role: 'img', 'aria-label': 'EasyTier 控制面与数据面实时流转图' },
+            // Zone backgrounds
+            h('rect', { x: 12, y: 12, width: 432, height: 408, rx: 14, className: 'et-flow-zone' }),
+            h('text', { x: 26, y: 34, className: 'et-flow-zone-title' }, `本机节点 · ${shortText(hostName, 26)}`),
+            h('text', { x: 430, y: 34, textAnchor: 'end', className: 'et-flow-zone-sub' }, `${physIface} (${physIp})`),
+
+            h('rect', { x: 476, y: 12, width: 432, height: 408, rx: 14, className: 'et-flow-zone' }),
+            h('text', { x: 490, y: 34, className: 'et-flow-zone-title' }, `远端服务器 · ${shortText(server.name || remoteHost, 24)}`),
+            h('text', { x: 894, y: 34, textAnchor: 'end', className: 'et-flow-zone-sub' }, server.networkName || '-'),
+
+            // ---- Edges ----
+            // UI -> local etdeck
+            ...flowEdge('e-ui-etdeck', 'M 196 84 L 236 84', 'is-ctrl', true, '2.2s', true),
+            // local etdeck <-> remote hub (Control Plane)
+            ...flowEdge('e-ctrl-hub', 'M 426 84 L 494 84', 'is-ctrl', isLoggedIn, '2.0s', true),
+            // remote hub -> remote RPC
+            ...flowEdge('e-hub-rpc', 'M 692 84 L 728 84', 'is-ctrl', isLoggedIn, '2.6s', false),
+            // local etdeck -> local easytier-core (managed child)
+            ...flowEdge('e-etdeck-core', 'M 331 118 L 331 158', 'is-ctrl', isRunning, '2.4s', false),
+            // local entry (SOCKS5 / TUN) -> local easytier-core
+            ...flowEdge('e-entry-core', 'M 196 192 L 236 192', 'is-data', isRunning && Boolean(socks5Addr || !noTunEnabled || forwardsCount), '1.8s', true),
+            // local easytier-core -> bypass relay / outbound
+            ...flowEdge('e-core-bypass', 'M 331 228 L 331 272', 'is-data', isRunning, '1.6s', true),
+            // DATA PLANE: local outbound -> remote easytier-server
+            ...flowEdge('e-data-tunnel', 'M 426 312 C 466 312, 456 206, 494 206', 'is-data', isRunning, '1.7s', true),
+
+            // Remote server -> peer cards
+            ...shownPeers.flatMap((p, idx) => {
+              const px = 494 + idx * (peerBoxWidth + peerGap) + peerBoxWidth / 2;
+              const isDirect = Boolean(p.isDirectP2p);
+              const cls = isDirect ? 'is-data' : 'is-relay';
+              const d = `M ${Math.min(840, Math.max(540, px))} 246 C ${px} 276, ${px} 288, ${px} 316`;
+              return flowEdge(`e-peer-${idx}`, d, cls, isRunning || Boolean(remotePeers.length), isDirect ? '1.8s' : '2.3s', true);
+            }),
+
+            // Edge labels
+            h('rect', { x: 432, y: 65, width: 56, height: 18, rx: 9, className: 'et-flow-pill is-ctrl' }),
+            h('text', { x: 460, y: 77, textAnchor: 'middle', className: 'et-flow-pill-txt is-ctrl' }, '控制面'),
+
+            h('text', { x: 340, y: 142, className: 'et-flow-edge-note' }, '拉起托管'),
+            h('text', { x: 340, y: 254, className: 'et-flow-edge-note' }, bypassEnabled ? '127.0.0.1 回环' : '本地进程'),
+
+            h('rect', { x: 416, y: 242, width: 92, height: 20, rx: 10, className: `et-flow-pill ${isRunning ? 'is-data' : 'is-idle'}` }),
+            h('text', { x: 462, y: 255, textAnchor: 'middle', className: `et-flow-pill-txt ${isRunning ? 'is-data' : 'is-idle'}` }, shortText(`${tunnelProto} · ${tunnelLat}`, 15)),
+
+            // ---- Node Cards (Left: Local Host) ----
+            // 1. Browser / DSH UI
+            h('rect', { x: 26, y: 50, width: 170, height: 68, rx: 10, className: 'et-flow-node' }),
+            h('text', { x: 38, y: 72, className: 'et-flow-node-title' }, '浏览器 / DSH 插件'),
+            h('text', { x: 38, y: 90, className: 'et-flow-node-mono' }, 'Web 控制台'),
+            h('text', { x: 38, y: 106, className: 'et-flow-node-sub' }, 'HTTP · 仅限本机'),
+
+            // 2. Local etdeck
+            h('rect', { x: 236, y: 50, width: 190, height: 68, rx: 10, className: 'et-flow-node is-ctrl' }),
+            h('circle', { cx: 412, cy: 66, r: 4, className: 'et-flow-status is-ok' }),
+            h('text', { x: 248, y: 72, className: 'et-flow-node-title' }, '本机 etdeck'),
+            h('text', { x: 248, y: 90, className: 'et-flow-node-mono' }, shortText(etdeckAddr, 22)),
+            h('text', { x: 248, y: 106, className: 'et-flow-node-sub' }, '本地管家 · 30s 配置同步'),
+
+            // 3. Local App Entry (SOCKS5 / PortForward / TUN)
+            h('rect', { x: 26, y: 158, width: 170, height: 70, rx: 10, className: `et-flow-node${isRunning ? ' is-data' : ''}` }),
+            h('text', { x: 38, y: 180, className: 'et-flow-node-title' }, entryTitle),
+            h('text', { x: 38, y: 198, className: 'et-flow-node-mono' }, shortText(entrySub, 21)),
+            h('text', { x: 38, y: 215, className: 'et-flow-node-sub' }, noTunEnabled ? '应用经此访问内网' : '全网虚拟网卡入口'),
+
+            // 4. Local easytier-core
+            h('rect', { x: 236, y: 158, width: 190, height: 70, rx: 10, className: `et-flow-node${isRunning ? ' is-data' : ''}` }),
+            h('circle', { cx: 412, cy: 174, r: 4, className: `et-flow-status ${isRunning ? 'is-ok' : 'is-idle'}` }),
+            h('text', { x: 248, y: 180, className: 'et-flow-node-title' }, '本机 easytier-core'),
+            h('text', { x: 248, y: 198, className: 'et-flow-node-mono' }, shortText(localVip, 22)),
+            h('text', { x: 248, y: 215, className: 'et-flow-node-sub' }, `${noTunEnabled ? 'No-TUN 用户态' : 'TUN 虚拟网卡'} · ${isRunning ? '运行中' : '未启动'}`),
+
+            // 5. Local Bypass / Physical NIC Outbound
+            h('rect', { x: 26, y: 272, width: 400, height: 126, rx: 10, className: `et-flow-node${isRunning ? ' is-data' : ''}` }),
+            h('circle', { cx: 412, cy: 290, r: 4, className: `et-flow-status ${isRunning ? (bypassEnabled ? 'is-ok' : 'is-warn') : 'is-idle'}` }),
+            h('text', { x: 40, y: 294, className: 'et-flow-node-title' }, bypassEnabled ? '本机 etdeck 物理网卡绕过转发器（绕开代理 TUN）' : '系统默认出口路由（未开启 TUN 绕过）'),
+            h('text', { x: 40, y: 318, className: 'et-flow-node-mono' }, `物理出口: ${physIface} · ${physIp}`),
+            h('text', { x: 40, y: 338, className: 'et-flow-node-mono' }, `回环映射: ${shortText(loopbackSummary, 40)}`),
+            h('text', { x: 40, y: 358, className: 'et-flow-node-mono' }, `实时流量: ${tunnelTraffic}`),
+            h('text', { x: 40, y: 382, className: 'et-flow-node-sub' }, bypassEnabled
+              ? '绑定物理网卡源 IP 直出主路由表，开关系统 TUN 代理均不受影响'
+              : '可在「本机接入与子网共享」中开启物理网卡绕过'),
+
+            // ---- Node Cards (Right: Remote Server & Peers) ----
+            // 6. Remote easytier-hub
+            h('rect', { x: 494, y: 50, width: 198, height: 68, rx: 10, className: `et-flow-node${isLoggedIn ? ' is-ctrl' : ''}` }),
+            h('circle', { cx: 678, cy: 66, r: 4, className: `et-flow-status ${isLoggedIn ? 'is-info' : 'is-idle'}` }),
+            h('text', { x: 506, y: 72, className: 'et-flow-node-title' }, '远端 easytier-hub'),
+            h('text', { x: 506, y: 90, className: 'et-flow-node-mono' }, shortText(remoteHubAddr, 23)),
+            h('text', { x: 506, y: 106, className: 'et-flow-node-sub' }, 'HTTPS 账号与配置中心'),
+
+            // 7. Remote RPC
+            h('rect', { x: 728, y: 50, width: 164, height: 68, rx: 10, className: 'et-flow-node' }),
+            h('text', { x: 740, y: 72, className: 'et-flow-node-title' }, '远端 RPC 管理口'),
+            h('text', { x: 740, y: 90, className: 'et-flow-node-mono' }, '127.0.0.1:15888'),
+            h('text', { x: 740, y: 106, className: 'et-flow-node-sub' }, '仅服务器本机查询'),
+
+            // 8. Remote easytier-server
+            h('rect', { x: 494, y: 160, width: 398, height: 86, rx: 10, className: `et-flow-node${isRunning || remotePeers.length ? ' is-data' : ''}` }),
+            h('circle', { cx: 878, cy: 178, r: 4, className: `et-flow-status ${topo?.remote?.serviceState === 'active' || remotePeers.length ? 'is-ok' : 'is-warn'}` }),
+            h('text', { x: 508, y: 182, className: 'et-flow-node-title' }, `远端 easytier-server · ${shortText(remoteServerName, 22)}`),
+            h('text', { x: 508, y: 204, className: 'et-flow-node-mono' }, `${remoteHost}${remotePorts}  ·  虚拟 IP ${remoteServerVip}`),
+            h('text', { x: 508, y: 224, className: 'et-flow-node-mono' }, `隧道: ${tunnelProto} · 延迟 ${tunnelLat} · 节点数 ${activePeers.length}`),
+
+            // 9. Dynamic Peer Nodes
+            ...(shownPeers.length
+              ? shownPeers.map((p, idx) => {
+                  const x = 494 + idx * (peerBoxWidth + peerGap);
+                  const isDirect = Boolean(p.isDirectP2p);
+                  return h('g', { key: `peer-card-${idx}` },
+                    h('rect', { x, y: 316, width: peerBoxWidth, height: 82, rx: 10, className: `et-flow-node ${isDirect ? 'is-data' : 'is-relay'}` }),
+                    h('circle', { cx: x + peerBoxWidth - 14, cy: 332, r: 4, className: `et-flow-status ${isDirect ? 'is-ok' : 'is-warn'}` }),
+                    h('text', { x: x + 12, y: 336, className: 'et-flow-node-title' }, shortText(p.hostname || '成员设备', shownPeers.length === 1 ? 26 : (shownPeers.length === 2 ? 16 : 11))),
+                    h('text', { x: x + 12, y: 356, className: 'et-flow-node-mono' }, shortText(p.ipv4 || 'DHCP', 18)),
+                    h('text', { x: x + 12, y: 374, className: 'et-flow-node-mono' }, shortText(`${p.cost || '-'} · ${p.latencyMs && p.latencyMs !== '-' ? p.latencyMs + 'ms' : '-'}`, shownPeers.length === 3 ? 14 : 24)),
+                    h('text', { x: x + 12, y: 390, className: 'et-flow-node-sub' }, shortText(
+                      p.rxBytes && p.rxBytes !== '-' ? `↓${p.rxBytes} / ↑${p.txBytes || '0'}` : (p.natType || '-'),
+                      shownPeers.length === 3 ? 14 : 26,
+                    )),
+                  );
+                })
+              : [
+                  h('g', { key: 'peer-empty' },
+                    h('rect', { x: 494, y: 316, width: 398, height: 82, rx: 10, className: 'et-flow-node is-empty' }),
+                    h('text', { x: 693, y: 352, textAnchor: 'middle', className: 'et-flow-node-title' }, '暂未发现其他在线成员节点'),
+                    h('text', { x: 693, y: 374, textAnchor: 'middle', className: 'et-flow-node-sub' }, '其他设备加入同一共享内网后将自动在此实时呈现'),
+                  ),
+                ]),
+            ...(extraPeers > 0
+              ? [h('text', { key: 'peer-extra', x: 892, y: 412, textAnchor: 'end', className: 'et-flow-zone-sub' }, `+ 另外 ${extraPeers} 个在线成员（见下方完整拓扑表）`)]
+              : []),
           ),
         ),
       );
@@ -330,8 +679,11 @@ window.__ModuleLoader__.load({
     // ---------- Tab 1: Shared Mesh Workspace ----------
     function MeshTab({ items, selectedId, topoMap, onSelect, onOpenLogin }) {
       const [subtab, setSubtab] = useState('topo');
+      const [livePoll, setLivePoll] = useState(true);
       const [busyId, setBusyId] = useState('');
       const [noTun, setNoTun] = useState(false);
+      const [bypassHostTun, setBypassHostTun] = useState(true);
+      const [socks5Proxy, setSocks5Proxy] = useState('');
       const [proxyCidrs, setProxyCidrs] = useState('');
       const [portForwards, setPortForwards] = useState('');
       const [pwModal, setPwModal] = useState(false);
@@ -345,12 +697,20 @@ window.__ModuleLoader__.load({
         if (!active) return;
         const s = active.server;
         setNoTun(Boolean(s.localNoTun));
+        setBypassHostTun(Boolean(s.localBypassHostTun));
+        setSocks5Proxy(s.localSocks5Proxy || '');
         setProxyCidrs((s.localProxyCidrs || []).join(','));
         setPortForwards((s.localPortForwards || [])
           .map((x) => `${x.proto || 'tcp'},${x.bindAddr},${x.dstAddr}${x.comment ? ',' + x.comment : ''}`)
           .join('\n'));
         refreshTopology(s.id);
       }, [activeId]);
+
+      useEffect(() => {
+        if (!activeId || subtab !== 'topo' || !livePoll) return;
+        const timer = setInterval(() => { refreshTopology(activeId); }, 3000);
+        return () => clearInterval(timer);
+      }, [activeId, subtab, livePoll]);
 
       const doJoin = async (id) => {
         setBusyId(id);
@@ -399,12 +759,23 @@ window.__ModuleLoader__.load({
           return { proto: proto || 'tcp', bindAddr, dstAddr, comment: comment || '' };
         }).filter((x) => x.bindAddr && x.dstAddr);
         try {
-          await apiFetch(`${API}/servers/${active.server.id}/mesh/prefs`, {
+          const res = await apiFetch(`${API}/servers/${active.server.id}/mesh/prefs`, {
             method: 'PUT',
-            body: { localNoTun: noTun, localProxyCidrs: cidrs, localPortForwards: forwards },
+            body: {
+              localNoTun: noTun,
+              localBypassHostTun: bypassHostTun,
+              localSocks5Proxy: socks5Proxy.trim(),
+              localProxyCidrs: cidrs,
+              localPortForwards: forwards,
+            },
           });
-          showToast('已保存本机接入偏好（如已运行请重新加入生效）');
+          if (res?.reloadError) {
+            showToast(`偏好已保存，但热重载失败: ${res.reloadError}`, 'err');
+          } else {
+            showToast(res?.reloaded ? '已保存偏好并热重载 EasyTier 内网连接' : '已保存本机接入偏好');
+          }
           await refreshAll();
+          if (res?.reloaded) setTimeout(() => refreshTopology(active.server.id), 1200);
         } catch (err) {
           showToast(err.message, 'err');
         }
@@ -481,7 +852,17 @@ window.__ModuleLoader__.load({
                   h('span', { className: `et-badge ${s.role === 'admin' ? 'et-badge-warn' : 'et-badge-info'}` }, s.role === 'admin' ? '管理员账号' : '普通成员'),
                 ),
                 h('div', { className: 'et-xs et-muted et-mono et-break' },
-                  `独立账号: ${s.username} · 分配 IP: ${s.assignedIpv4 || 'DHCP 自动'} · 模式: ${s.localNoTun ? 'No-TUN 端口转发' : 'TUN 全内网共享'}`,
+                  [
+                    `独立账号: ${s.username}`,
+                    `分配 IP: ${s.assignedIpv4 || 'DHCP 自动'}`,
+                    `模式: ${s.localNoTun ? 'No-TUN (SOCKS5/端口转发)' : 'TUN 全内网共享'}`,
+                    r.running && r.bypassHostTun
+                      ? `本机 TUN 绕过: ${r.bypassInterface || '物理网卡'} (${r.bypassSourceIp || '-'})`
+                      : (s.localBypassHostTun ? '本机 TUN 绕过: 已启用' : null),
+                    (r.running ? r.socks5Proxy : s.localSocks5Proxy)
+                      ? `SOCKS5: ${r.running ? r.socks5Proxy : s.localSocks5Proxy}`
+                      : null,
+                  ].filter(Boolean).join(' · '),
                 ),
               ),
               h('div', { className: 'et-actions' },
@@ -520,31 +901,40 @@ window.__ModuleLoader__.load({
             h('button', { type: 'button', className: `et-subtab${subtab === 'logs' ? ' is-active' : ''}`, onClick: () => setSubtab('logs') }, '本机运行日志'),
           ),
 
-          subtab === 'topo' ? h('div', { className: 'et-table-wrap et-scroll-table' },
-            h('table', { className: 'et-table' },
-              h('thead', null,
-                h('tr', null,
-                  h('th', null, '成员设备'),
-                  h('th', null, '虚拟 IP'),
-                  h('th', null, '链路模式'),
-                  h('th', null, '延迟 (ms)'),
-                  h('th', null, 'NAT 类型'),
-                  h('th', null, '协议'),
-                  h('th', null, '收 / 发流量'),
+          subtab === 'topo' ? h('div', { className: 'et-stack' },
+            h(MeshFlowDiagram, {
+              server: s,
+              runner: topo.runner || r,
+              topo,
+              livePoll,
+              onToggleLive: () => setLivePoll((v) => !v),
+            }),
+            h('div', { className: 'et-table-wrap et-scroll-table' },
+              h('table', { className: 'et-table' },
+                h('thead', null,
+                  h('tr', null,
+                    h('th', null, '成员设备'),
+                    h('th', null, '虚拟 IP'),
+                    h('th', null, '链路模式'),
+                    h('th', null, '延迟 (ms)'),
+                    h('th', null, 'NAT 类型'),
+                    h('th', null, '协议'),
+                    h('th', null, '收 / 发流量'),
+                  ),
                 ),
-              ),
-              h('tbody', null,
-                !peers.length
-                  ? h('tr', null, h('td', { colSpan: 7, className: 'et-center et-muted' }, r.running ? '已加入内网，等待对端节点上线或打洞同步...' : '点击上方「加入共享内网」后即可实时查看所有成员与 P2P 直连状态'))
-                  : peers.map((p, idx) => h('tr', { key: `${p.hostname}-${idx}` },
-                      h('td', { className: 'et-strong' }, p.hostname || '-'),
-                      h('td', { className: 'et-mono' }, p.ipv4 || '-'),
-                      h('td', null, h('span', { className: `et-badge ${p.isDirectP2p ? 'et-badge-ok' : 'et-badge-warn'}` }, p.cost || '-')),
-                      h('td', { className: 'et-mono' }, p.latencyMs || '-'),
-                      h('td', { className: 'et-xs et-muted' }, p.natType || '-'),
-                      h('td', { className: 'et-mono et-xs' }, p.tunnelProto || '-'),
-                      h('td', { className: 'et-mono et-xs' }, `${p.rxBytes || '0'} / ${p.txBytes || '0'}`),
-                    )),
+                h('tbody', null,
+                  !peers.length
+                    ? h('tr', null, h('td', { colSpan: 7, className: 'et-center et-muted' }, r.running ? '已加入内网，等待对端节点上线或打洞同步...' : '点击上方「加入共享内网」后即可实时查看所有成员与 P2P 直连状态'))
+                    : peers.map((p, idx) => h('tr', { key: `${p.hostname}-${idx}` },
+                        h('td', { className: 'et-strong' }, p.hostname || '-'),
+                        h('td', { className: 'et-mono' }, p.ipv4 || '-'),
+                        h('td', null, h('span', { className: `et-badge ${p.isDirectP2p ? 'et-badge-ok' : 'et-badge-warn'}` }, p.cost || '-')),
+                        h('td', { className: 'et-mono' }, p.latencyMs || '-'),
+                        h('td', { className: 'et-xs et-muted' }, p.natType || '-'),
+                        h('td', { className: 'et-mono et-xs' }, p.tunnelProto || '-'),
+                        h('td', { className: 'et-mono et-xs' }, `${p.rxBytes || '0'} / ${p.txBytes || '0'}`),
+                      )),
+                ),
               ),
             ),
           ) : null,
@@ -553,9 +943,25 @@ window.__ModuleLoader__.load({
             h('div', { className: 'et-subcard et-row et-between' },
               h('div', null,
                 h('div', { className: 'et-strong' }, '无 TUN 免管理员权限模式 (No-TUN)'),
-                h('div', { className: 'et-xs et-muted' }, '关闭时使用虚拟网卡共享整个 EasyTier 内网；开启时免管理员权限，通过下方端口转发定向访问。'),
+                h('div', { className: 'et-xs et-muted' }, '开启后不创建虚拟网卡，避免与系统代理 TUN 路由冲突且免 root 权限；搭配下方 SOCKS5 代理或端口转发访问整个内网。'),
               ),
               h(Switch, { checked: noTun, onChange: setNoTun, label: '切换无 TUN 模式' }),
+            ),
+            h('div', { className: 'et-subcard et-row et-between' },
+              h('div', null,
+                h('div', { className: 'et-strong' }, '绕过本机 TUN 代理（物理网卡直出）'),
+                h('div', { className: 'et-xs et-muted' }, '自动识别主路由表中的物理出口网卡并绑定源 IP 转发 TCP/UDP；本机无论开关系统 TUN 代理均不受影响，并可恢复 UDP 直连。'),
+              ),
+              h(Switch, { checked: bypassHostTun, onChange: setBypassHostTun, label: '切换绕过本机 TUN 代理' }),
+            ),
+            h('div', { className: 'et-field' },
+              h('label', { className: 'et-label' }, '本机内网 SOCKS5 代理入口（No-TUN 推荐，如 127.0.0.1:10880 或 10880，留空关闭）'),
+              h('input', {
+                className: 'et-input et-mono',
+                placeholder: '127.0.0.1:10880（开启后可用 SOCKS5 或代理分流访问整个虚拟内网）',
+                value: socks5Proxy,
+                onChange: (e) => setSocks5Proxy(e.target.value),
+              }),
             ),
             h('div', { className: 'et-field' },
               h('label', { className: 'et-label' }, '向外共享本机所在局域网子网 CIDR（逗号分隔，如 192.168.1.0/24）'),
@@ -601,7 +1007,9 @@ window.__ModuleLoader__.load({
     }
 
     // ---------- Tab 2: SSH Remote Deployment ----------
-    function DeployTab() {
+    function DeployTab({ authHub, onRefreshAuth }) {
+      const [sshProfileId, setSshProfileId] = useState('');
+      const [adminAccountProfileId, setAdminAccountProfileId] = useState('');
       const [form, setForm] = useState({
         host: '', sshPort: '22', sshUser: 'root', sshPassword: '', sudoPassword: '',
         sshKey: '', sshKeyPass: '', hubPort: '18500', relayPort: '11010', wsPort: '11011',
@@ -611,13 +1019,39 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = useState('');
       const [output, setOutput] = useState('准备就绪：建议先点击「只读探查环境」，确认端口与系统环境无冲突后再部署。');
 
+      const selectedAuthSsh = authHub?.unlocked
+        ? (authHub.sshHosts || []).find((s) => s.id === sshProfileId) || null
+        : null;
+      const selectedAdminAccount = authHub?.unlocked
+        ? (authHub.accounts || []).find((a) => a.id === adminAccountProfileId) || null
+        : null;
+
       const setField = (k) => (v) => setForm((f) => ({ ...f, [k]: v }));
       const payload = () => ({
-        ...form,
-        sshPort: Number(form.sshPort || 22),
+        ...(selectedAuthSsh
+          ? {
+              sshProfileId: selectedAuthSsh.id,
+              sudoPassword: form.sudoPassword,
+            }
+          : {
+              host: form.host,
+              sshPort: Number(form.sshPort || 22),
+              sshUser: form.sshUser,
+              sshPassword: form.sshPassword,
+              sudoPassword: form.sudoPassword,
+              sshKey: form.sshKey,
+              sshKeyPass: form.sshKeyPass,
+            }),
         hubPort: Number(form.hubPort || 18500),
         relayPort: Number(form.relayPort || 11010),
         wsPort: Number(form.wsPort || 11011),
+        networkName: form.networkName,
+        networkCidr: form.networkCidr,
+        serverIpv4: form.serverIpv4,
+        ...(selectedAdminAccount
+          ? { adminAccountProfileId: selectedAdminAccount.id }
+          : { adminUser: form.adminUser, adminPass: form.adminPass }),
+        force: form.force,
       });
 
       const doScan = async () => {
@@ -651,8 +1085,9 @@ window.__ModuleLoader__.load({
       };
 
       const doUninstall = async () => {
-        if (!form.host) return showToast('请先填写目标服务器地址', 'err');
-        if (!confirm(`确定通过 SSH 卸载 ${form.host} 上的 EasyTier 服务端与 Hub？`)) return;
+        const targetLabel = selectedAuthSsh ? `${selectedAuthSsh.name} (${selectedAuthSsh.host})` : form.host;
+        if (!targetLabel) return showToast('请先选择凭据中心 SSH 主机或填写目标服务器地址', 'err');
+        if (!confirm(`确定通过 SSH 卸载 ${targetLabel} 上的 EasyTier 服务端与 Hub？`)) return;
         setBusy('uninstall');
         setOutput('正在通过 SSH 卸载远端服务...');
         try {
@@ -674,7 +1109,13 @@ window.__ModuleLoader__.load({
             ),
           ),
           h('form', { className: 'et-stack', onSubmit: doDeploy },
-            h('div', { className: 'et-grid-3' },
+            h(AuthHubSshPicker, {
+              authHub,
+              value: sshProfileId,
+              onChange: setSshProfileId,
+              onRefresh: onRefreshAuth,
+            }),
+            !selectedAuthSsh ? h('div', { className: 'et-grid-3' },
               h('div', { className: 'et-field' },
                 h('label', { className: 'et-label' }, '服务器地址 (Host / IP)'),
                 h('input', { className: 'et-input et-mono', required: true, placeholder: '1.2.3.4', value: form.host, onChange: (e) => setField('host')(e.target.value) }),
@@ -687,8 +1128,8 @@ window.__ModuleLoader__.load({
                 h('label', { className: 'et-label' }, 'SSH 用户名'),
                 h('input', { className: 'et-input', value: form.sshUser, onChange: (e) => setField('sshUser')(e.target.value) }),
               ),
-            ),
-            h('div', { className: 'et-grid-2' },
+            ) : null,
+            !selectedAuthSsh ? h('div', { className: 'et-grid-2' },
               h('div', { className: 'et-field' },
                 h('label', { className: 'et-label' }, 'SSH 密码（私钥登录可留空）'),
                 h('input', { className: 'et-input', type: 'password', value: form.sshPassword, onChange: (e) => setField('sshPassword')(e.target.value) }),
@@ -697,13 +1138,16 @@ window.__ModuleLoader__.load({
                 h('label', { className: 'et-label' }, 'sudo 密码（非 root 且需要时填写）'),
                 h('input', { className: 'et-input', type: 'password', placeholder: '默认复用 SSH 密码', value: form.sudoPassword, onChange: (e) => setField('sudoPassword')(e.target.value) }),
               ),
+            ) : h('div', { className: 'et-field' },
+              h('label', { className: 'et-label' }, 'sudo 密码覆盖（可选，留空沿用凭据中心）'),
+              h('input', { className: 'et-input', type: 'password', placeholder: '留空沿用凭据中心配置', value: form.sudoPassword, onChange: (e) => setField('sudoPassword')(e.target.value) }),
             ),
-            h(SshKeyPicker, {
+            !selectedAuthSsh ? h(SshKeyPicker, {
               value: form.sshKey,
               passphrase: form.sshKeyPass,
               onChangeKey: setField('sshKey'),
               onChangePass: setField('sshKeyPass'),
-            }),
+            }) : null,
             h('div', { className: 'et-grid-3' },
               h('div', { className: 'et-field' },
                 h('label', { className: 'et-label' }, 'Hub HTTPS 端口'),
@@ -732,7 +1176,15 @@ window.__ModuleLoader__.load({
                 h('input', { className: 'et-input et-mono', value: form.serverIpv4, onChange: (e) => setField('serverIpv4')(e.target.value) }),
               ),
             ),
-            h('div', { className: 'et-grid-2' },
+            h(AuthHubAccountPicker, {
+              authHub,
+              value: adminAccountProfileId,
+              onChange: setAdminAccountProfileId,
+              onRefresh: onRefreshAuth,
+              title: '初始管理员账号：可选从凭据中心安全注入（经本次 SSH 通道注册）',
+              manualLabel: '手动填写初始管理员账密（或留空稍后注册）',
+            }),
+            !selectedAdminAccount ? h('div', { className: 'et-grid-2' },
               h('div', { className: 'et-field' },
                 h('label', { className: 'et-label' }, '初始管理员账号（经本次 SSH 通道注册）'),
                 h('input', { className: 'et-input', placeholder: '例如 admin', value: form.adminUser, onChange: (e) => setField('adminUser')(e.target.value) }),
@@ -741,7 +1193,7 @@ window.__ModuleLoader__.load({
                 h('label', { className: 'et-label' }, '初始管理员密码（至少 6 位）'),
                 h('input', { className: 'et-input', type: 'password', value: form.adminPass, onChange: (e) => setField('adminPass')(e.target.value) }),
               ),
-            ),
+            ) : null,
             h('div', { className: 'et-subcard et-row et-between' },
               h('div', null,
                 h('div', { className: 'et-strong' }, '强制覆盖已有部署'),
@@ -761,7 +1213,9 @@ window.__ModuleLoader__.load({
     }
 
     // ---------- Tab 3: SSH-Only Admin Registration ----------
-    function RegisterAdminTab() {
+    function RegisterAdminTab({ authHub, onRefreshAuth }) {
+      const [sshProfileId, setSshProfileId] = useState('');
+      const [accountProfileId, setAccountProfileId] = useState('');
       const [form, setForm] = useState({
         host: '', sshPort: '22', sshUser: 'root', sshPassword: '', sudoPassword: '',
         sshKey: '', sshKeyPass: '', username: '', password: '', role: 'admin',
@@ -770,14 +1224,42 @@ window.__ModuleLoader__.load({
       const [output, setOutput] = useState('等待 SSH 管理员注册操作...');
       const setField = (k) => (v) => setForm((f) => ({ ...f, [k]: v }));
 
+      const selectedAuthSsh = authHub?.unlocked
+        ? (authHub.sshHosts || []).find((s) => s.id === sshProfileId) || null
+        : null;
+      const selectedAccount = authHub?.unlocked
+        ? (authHub.accounts || []).find((a) => a.id === accountProfileId) || null
+        : null;
+
       const submit = async (e) => {
         e.preventDefault();
         setBusy(true);
         setOutput('正在通过 SSH 通道在远端注册管理员账号...');
         try {
+          const body = {
+            ...(selectedAuthSsh
+              ? {
+                  sshProfileId: selectedAuthSsh.id,
+                  sudoPassword: form.sudoPassword,
+                }
+              : {
+                  host: form.host,
+                  sshPort: Number(form.sshPort || 22),
+                  sshUser: form.sshUser,
+                  sshPassword: form.sshPassword,
+                  sudoPassword: form.sudoPassword,
+                  sshKey: form.sshKey,
+                  sshKeyPass: form.sshKeyPass,
+                }),
+            ...(selectedAccount
+              ? { accountProfileId: selectedAccount.id }
+              : { username: form.username, password: form.password }),
+            role: form.role,
+            autoLogin: true,
+          };
           const res = await apiFetch(`${API}/deploy/register-admin`, {
             method: 'POST',
-            body: { ...form, sshPort: Number(form.sshPort || 22), autoLogin: true },
+            body,
           });
           setOutput(JSON.stringify(res, null, 2));
           if (res.server) shared.selectedId = res.server.id;
@@ -798,7 +1280,13 @@ window.__ModuleLoader__.load({
             '管理员账号 (admin) 仅允许通过目标服务器 SSH 连接注册。远程 Hub HTTPS 接口刻意屏蔽了管理员注册与提权接口，密码仅经标准输入传递。',
           ),
           h('form', { className: 'et-stack', onSubmit: submit },
-            h('div', { className: 'et-grid-3' },
+            h(AuthHubSshPicker, {
+              authHub,
+              value: sshProfileId,
+              onChange: setSshProfileId,
+              onRefresh: onRefreshAuth,
+            }),
+            !selectedAuthSsh ? h('div', { className: 'et-grid-3' },
               h('div', { className: 'et-field' },
                 h('label', { className: 'et-label' }, '远程服务器地址'),
                 h('input', { className: 'et-input et-mono', required: true, placeholder: '1.2.3.4', value: form.host, onChange: (e) => setField('host')(e.target.value) }),
@@ -811,8 +1299,8 @@ window.__ModuleLoader__.load({
                 h('label', { className: 'et-label' }, 'SSH 用户名'),
                 h('input', { className: 'et-input', value: form.sshUser, onChange: (e) => setField('sshUser')(e.target.value) }),
               ),
-            ),
-            h('div', { className: 'et-grid-2' },
+            ) : null,
+            !selectedAuthSsh ? h('div', { className: 'et-grid-2' },
               h('div', { className: 'et-field' },
                 h('label', { className: 'et-label' }, 'SSH 密码'),
                 h('input', { className: 'et-input', type: 'password', value: form.sshPassword, onChange: (e) => setField('sshPassword')(e.target.value) }),
@@ -821,22 +1309,33 @@ window.__ModuleLoader__.load({
                 h('label', { className: 'et-label' }, 'sudo 密码（非 root 需要时）'),
                 h('input', { className: 'et-input', type: 'password', value: form.sudoPassword, onChange: (e) => setField('sudoPassword')(e.target.value) }),
               ),
+            ) : h('div', { className: 'et-field' },
+              h('label', { className: 'et-label' }, 'sudo 密码覆盖（可选，留空沿用凭据中心）'),
+              h('input', { className: 'et-input', type: 'password', placeholder: '留空沿用凭据中心配置', value: form.sudoPassword, onChange: (e) => setField('sudoPassword')(e.target.value) }),
             ),
-            h(SshKeyPicker, {
+            !selectedAuthSsh ? h(SshKeyPicker, {
               value: form.sshKey,
               passphrase: form.sshKeyPass,
               onChangeKey: setField('sshKey'),
               onChangePass: setField('sshKeyPass'),
+            }) : null,
+            h(AuthHubAccountPicker, {
+              authHub,
+              value: accountProfileId,
+              onChange: setAccountProfileId,
+              onRefresh: onRefreshAuth,
+              title: '要注册的账号密码：可选从凭据中心安全注入',
+              manualLabel: '手动输入要注册的用户名与密码',
             }),
-            h('div', { className: 'et-grid-3' },
-              h('div', { className: 'et-field' },
+            h('div', { className: selectedAccount ? 'et-field' : 'et-grid-3' },
+              !selectedAccount ? h('div', { className: 'et-field' },
                 h('label', { className: 'et-label' }, '新账号用户名'),
                 h('input', { className: 'et-input', required: true, placeholder: 'opsadmin', value: form.username, onChange: (e) => setField('username')(e.target.value) }),
-              ),
-              h('div', { className: 'et-field' },
+              ) : null,
+              !selectedAccount ? h('div', { className: 'et-field' },
                 h('label', { className: 'et-label' }, '新账号密码（至少 6 位）'),
                 h('input', { className: 'et-input', type: 'password', required: true, minLength: 6, value: form.password, onChange: (e) => setField('password')(e.target.value) }),
-              ),
+              ) : null,
               h('div', { className: 'et-field' },
                 h('label', { className: 'et-label' }, '角色'),
                 h('select', { className: 'et-select', value: form.role, onChange: (e) => setField('role')(e.target.value) },
@@ -920,6 +1419,7 @@ window.__ModuleLoader__.load({
               enableKcpProxy: Boolean(cfg.enableKcpProxy),
               enableQuicProxy: Boolean(cfg.enableQuicProxy),
               serverNoTun: Boolean(cfg.serverNoTun),
+              defaultClientNoTun: Boolean(cfg.defaultClientNoTun),
               restart: true,
             },
           });
@@ -1074,6 +1574,10 @@ window.__ModuleLoader__.load({
             h('div', { className: 'et-subcard et-row et-between' },
               h('span', { className: 'et-xs' }, '服务端无 TUN 纯中继模式'),
               h(Switch, { checked: cfg.serverNoTun, onChange: (v) => setCfg({ ...cfg, serverNoTun: v }) }),
+            ),
+            h('div', { className: 'et-subcard et-row et-between' },
+              h('span', { className: 'et-xs' }, '新成员客户端默认无 TUN 模式 (No-TUN)'),
+              h(Switch, { checked: cfg.defaultClientNoTun, onChange: (v) => setCfg({ ...cfg, defaultClientNoTun: v }) }),
             ),
           ),
           h('div', { className: 'et-actions' },
@@ -1253,8 +1757,14 @@ window.__ModuleLoader__.load({
             onSelect: (id) => { shared.selectedId = id; emit(); },
             onOpenLogin: () => setLoginOpen(true),
           }) : null,
-          tab === 'deploy' ? h(DeployTab) : null,
-          tab === 'regadmin' ? h(RegisterAdminTab) : null,
+          tab === 'deploy' ? h(DeployTab, {
+            authHub: meta?.authHub || null,
+            onRefreshAuth: refreshAll,
+          }) : null,
+          tab === 'regadmin' ? h(RegisterAdminTab, {
+            authHub: meta?.authHub || null,
+            onRefreshAuth: refreshAll,
+          }) : null,
           tab === 'admin' ? h(AdminTab, {
             items: store.items,
             selectedId: store.selectedId,
@@ -1262,7 +1772,11 @@ window.__ModuleLoader__.load({
           }) : null,
         ),
 
-        loginOpen ? h(LoginModal, { onClose: () => setLoginOpen(false) }) : null,
+        loginOpen ? h(LoginModal, {
+          authHub: meta?.authHub || null,
+          onRefreshAuth: refreshAll,
+          onClose: () => setLoginOpen(false),
+        }) : null,
 
         store.toast ? h('div', { className: 'et-toast' },
           h('span', { className: `et-dot ${store.toast.kind === 'err' ? 'is-err' : 'is-ok'}` }),
@@ -1420,6 +1934,46 @@ window.__ModuleLoader__.load({
 
 @keyframes et-pulse { 0%, 100% { box-shadow: 0 0 0 0 var(--et-ok-soft); } 60% { box-shadow: 0 0 0 5px transparent; } }
 @keyframes et-pop { from { opacity: 0; transform: translateY(6px) scale(0.985); } to { opacity: 1; transform: translateY(0) scale(1); } }
+@keyframes et-dash-flow { from { stroke-dashoffset: 24; } to { stroke-dashoffset: 0; } }
+
+.et-flow-card { border: 1px solid var(--et-border-1); border-radius: var(--et-radius-md); background: var(--et-bg); overflow: hidden; }
+.et-flow-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 10px 13px; border-bottom: 1px solid var(--et-border-1); background: var(--et-surface-1); }
+.et-flow-legend { display: inline-flex; align-items: center; color: var(--et-text-2); }
+.et-flow-canvas-wrap { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; padding: 8px 6px; box-sizing: border-box; }
+.et-flow-svg { display: block; width: 100%; min-width: 680px; height: auto; }
+.et-flow-zone { fill: var(--et-surface-1); stroke: var(--et-border-2); stroke-width: 1; stroke-dasharray: 5 4; }
+.et-flow-zone-title { fill: var(--et-text-1); font-size: 12.5px; font-weight: 650; font-family: var(--et-sans); }
+.et-flow-zone-sub { fill: var(--et-text-3); font-size: 11px; font-family: var(--et-mono); }
+.et-flow-node { fill: var(--et-card-bg); stroke: var(--et-border-2); stroke-width: 1.2; }
+.et-flow-node.is-ctrl { stroke: var(--et-brand); }
+.et-flow-node.is-data { stroke: var(--et-ok); }
+.et-flow-node.is-relay { stroke: var(--et-warn); }
+.et-flow-node.is-empty { fill: var(--et-surface-2); stroke: var(--et-border-2); stroke-dasharray: 4 4; }
+.et-flow-node-title { fill: var(--et-text-1); font-size: 12px; font-weight: 600; font-family: var(--et-sans); }
+.et-flow-node-mono { fill: var(--et-text-1); font-size: 11px; font-family: var(--et-mono); }
+.et-flow-node-sub { fill: var(--et-text-2); font-size: 10.5px; font-family: var(--et-sans); }
+.et-flow-edge-note { fill: var(--et-text-3); font-size: 10.5px; font-family: var(--et-sans); }
+.et-flow-path { fill: none; stroke-width: 2; stroke-linecap: round; }
+.et-flow-path.is-ctrl { stroke: var(--et-brand); }
+.et-flow-path.is-data { stroke: var(--et-ok); }
+.et-flow-path.is-relay { stroke: var(--et-warn); }
+.et-flow-path.is-live { stroke-dasharray: 6 6; animation: et-dash-flow 1.1s linear infinite; }
+.et-flow-path.is-idle { stroke: var(--et-border-3); stroke-dasharray: 4 4; opacity: 0.65; }
+.et-flow-orb.is-ctrl { fill: var(--et-brand); }
+.et-flow-orb.is-data { fill: var(--et-ok); }
+.et-flow-orb.is-relay { fill: var(--et-warn); }
+.et-flow-status.is-ok { fill: var(--et-ok); }
+.et-flow-status.is-info { fill: var(--et-brand); }
+.et-flow-status.is-warn { fill: var(--et-warn); }
+.et-flow-status.is-idle { fill: var(--et-text-3); }
+.et-flow-pill { stroke-width: 1; }
+.et-flow-pill.is-ctrl { fill: var(--et-surface-1); stroke: var(--et-brand); }
+.et-flow-pill.is-data { fill: var(--et-surface-1); stroke: var(--et-ok); }
+.et-flow-pill.is-idle { fill: var(--et-surface-2); stroke: var(--et-border-2); }
+.et-flow-pill-txt { font-size: 10px; font-weight: 600; font-family: var(--et-mono); }
+.et-flow-pill-txt.is-ctrl { fill: var(--et-brand); }
+.et-flow-pill-txt.is-data { fill: var(--et-ok); }
+.et-flow-pill-txt.is-idle { fill: var(--et-text-2); }
 
 .et-dot { width: 8px; height: 8px; border-radius: 999px; display: inline-block; flex-shrink: 0; }
 .et-dot-sm { width: 6px; height: 6px; border-radius: 999px; display: inline-block; flex-shrink: 0; margin-right: 4px; }

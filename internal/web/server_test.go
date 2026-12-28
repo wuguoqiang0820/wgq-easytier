@@ -117,10 +117,25 @@ func TestWebAPIEndToEndIndependentAuth(t *testing.T) {
 
 	// 4. Admin updates server config -> succeeds
 	code, res = doJSON(http.MethodPut, "/api/v1/servers/"+sid+"/admin/mesh-config", map[string]any{
-		"enableQuicProxy": true,
+		"enableQuicProxy":    true,
+		"defaultClientNoTun": true,
 	})
 	if code != 200 || res["ok"] != true {
 		t.Fatalf("admin config update failed: code=%d res=%v", code, res)
+	}
+
+	// 4.5 Local mesh prefs (No-TUN + SOCKS5 + Bypass Host TUN)
+	code, res = doJSON(http.MethodPut, "/api/v1/servers/"+sid+"/mesh/prefs", map[string]any{
+		"localNoTun":         true,
+		"localBypassHostTun": true,
+		"localSocks5Proxy":   "10880",
+	})
+	if code != 200 || res["ok"] != true {
+		t.Fatalf("mesh prefs update failed: code=%d res=%v", code, res)
+	}
+	updatedSrv := res["data"].(map[string]any)["server"].(map[string]any)
+	if updatedSrv["localNoTun"] != true || updatedSrv["localBypassHostTun"] != true || updatedSrv["localSocks5Proxy"] != "socks5://127.0.0.1:10880" {
+		t.Fatalf("unexpected saved prefs: %v", updatedSrv)
 	}
 
 	// 5. Static Web UI index serves cleanly

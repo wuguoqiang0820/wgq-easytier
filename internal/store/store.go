@@ -41,6 +41,8 @@ type ServerRecord struct {
 	AssignedIPv4       string                 `json:"assignedIpv4,omitempty"`
 	NetworkName        string                 `json:"networkName,omitempty"`
 	LocalNoTun         bool                   `json:"localNoTun"`
+	LocalSocks5Proxy   string                 `json:"localSocks5Proxy,omitempty"`
+	LocalBypassHostTun bool                   `json:"localBypassHostTun"`
 	LocalProxyCIDRs    []string               `json:"localProxyCidrs,omitempty"`
 	LocalPortForwards  []easytier.PortForward `json:"localPortForwards,omitempty"`
 	AutoJoin           bool                   `json:"autoJoin"`
@@ -62,6 +64,8 @@ type PublicServer struct {
 	AssignedIPv4       string                 `json:"assignedIpv4,omitempty"`
 	NetworkName        string                 `json:"networkName,omitempty"`
 	LocalNoTun         bool                   `json:"localNoTun"`
+	LocalSocks5Proxy   string                 `json:"localSocks5Proxy,omitempty"`
+	LocalBypassHostTun bool                   `json:"localBypassHostTun"`
 	LocalProxyCIDRs    []string               `json:"localProxyCidrs,omitempty"`
 	LocalPortForwards  []easytier.PortForward `json:"localPortForwards,omitempty"`
 	AutoJoin           bool                   `json:"autoJoin"`
@@ -83,6 +87,8 @@ func (r ServerRecord) Public() PublicServer {
 		AssignedIPv4:       r.AssignedIPv4,
 		NetworkName:        r.NetworkName,
 		LocalNoTun:         r.LocalNoTun,
+		LocalSocks5Proxy:   r.LocalSocks5Proxy,
+		LocalBypassHostTun: r.LocalBypassHostTun,
 		LocalProxyCIDRs:    append([]string(nil), r.LocalProxyCIDRs...),
 		LocalPortForwards:  append([]easytier.PortForward(nil), r.LocalPortForwards...),
 		AutoJoin:           r.AutoJoin,
