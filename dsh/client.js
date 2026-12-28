@@ -63,45 +63,116 @@ window.__ModuleLoader__.load({
       return json.data;
     }
 
+    let refreshAllInFlight = null;
+    const topoReqSeq = Object.create(null);
+    const topoInFlight = Object.create(null);
+
     async function refreshAll() {
-      shared.loading = true;
-      shared.error = '';
-      emit();
-      try {
-        const meta = await apiFetch(`${BASE}/meta`);
-        shared.meta = meta;
-        if (meta && meta.ready) {
-          const srvRes = await apiFetch(`${API}/servers`);
-          shared.items = srvRes.items || [];
-          if (!shared.selectedId && shared.items.length > 0) {
-            shared.selectedId = shared.items[0].server.id;
-          } else if (shared.selectedId && !shared.items.some((x) => x.server.id === shared.selectedId)) {
-            shared.selectedId = shared.items[0]?.server.id || '';
-          }
-        } else {
-          shared.items = [];
-        }
-      } catch (err) {
-        shared.error = err.message || String(err);
-      } finally {
-        shared.loading = false;
+      if (refreshAllInFlight) return refreshAllInFlight;
+      refreshAllInFlight = (async () => {
+        shared.loading = true;
+        shared.error = '';
         emit();
-      }
+        try {
+          const meta = await apiFetch(`${BASE}/meta`);
+          shared.meta = meta;
+          if (meta && meta.ready) {
+            const srvRes = await apiFetch(`${API}/servers`);
+            shared.items = srvRes.items || [];
+            if (!shared.selectedId && shared.items.length > 0) {
+              shared.selectedId = shared.items[0].server.id;
+            } else if (shared.selectedId && !shared.items.some((x) => x.server.id === shared.selectedId)) {
+              shared.selectedId = shared.items[0]?.server.id || '';
+            }
+          } else {
+            shared.items = [];
+          }
+        } catch (err) {
+          shared.error = err.message || String(err);
+        } finally {
+          shared.loading = false;
+          refreshAllInFlight = null;
+          emit();
+        }
+      })();
+      return refreshAllInFlight;
     }
 
-    async function refreshTopology(serverId) {
+    async function refreshTopology(serverId, opts = {}) {
       if (!serverId) return null;
+      if (opts.silent && topoInFlight[serverId]) return null;
+      const seq = (topoReqSeq[serverId] || 0) + 1;
+      topoReqSeq[serverId] = seq;
+      topoInFlight[serverId] = true;
       try {
+        const encId = encodeURIComponent(serverId);
         const [topo, logs] = await Promise.all([
-          apiFetch(`${API}/servers/${serverId}/mesh/topology`),
-          apiFetch(`${API}/servers/${serverId}/mesh/logs?lines=120`),
+          apiFetch(`${API}/servers/${encId}/mesh/topology`),
+          apiFetch(`${API}/servers/${encId}/mesh/logs?lines=120`),
         ]);
+        if (topoReqSeq[serverId] !== seq) return null;
         shared.topoMap = { ...shared.topoMap, [serverId]: { ...topo, logs: logs.logs || [] } };
         emit();
         return shared.topoMap[serverId];
       } catch {
         return null;
+      } finally {
+        if (topoReqSeq[serverId] === seq) {
+          topoInFlight[serverId] = false;
+        }
       }
+    }
+
+    function bareIpValue(v) {
+      const s = String(v || '').split('/')[0].trim();
+      return s === '-' ? '' : s;
+    }
+
+    function formatLocalLastSeen(iso) {
+      if (!iso) return '离线';
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return '离线';
+      const pad = (n) => String(n).padStart(2, '0');
+      return `上次在线 ${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    }
+
+    function cidrHostBounds(cidr) {
+      const m = String(cidr || '10.144.0.0/24').trim().match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)\/(\d+)$/);
+      if (!m) return { mask: 24, maxHost: 254 };
+      const mask = Number(m[5]);
+      if (mask < 16 || mask > 30) return { mask: 24, maxHost: 254 };
+      return { mask, maxHost: (1 << (32 - mask)) - 2 };
+    }
+
+    function parseForwardLinesStrict(text) {
+      const out = [];
+      const lines = String(text || '').split('\n');
+      lines.forEach((raw, idx) => {
+        const line = raw.trim();
+        if (!line) return;
+        const parts = line.split(',');
+        if (parts.length < 3) {
+          throw new Error(`第 ${idx + 1} 行端口转发格式无效，应为 proto,bindAddr,dstAddr[,comment]`);
+        }
+        const proto = parts[0].trim().toLowerCase() || 'tcp';
+        const bindAddr = parts[1].trim();
+        const dstAddr = parts[2].trim();
+        const comment = parts.slice(3).join(',').trim();
+        if (proto !== 'tcp' && proto !== 'udp') {
+          throw new Error(`第 ${idx + 1} 行协议无效 (${proto})，仅支持 tcp 或 udp`);
+        }
+        for (const [label, addr] of [['本地监听地址', bindAddr], ['目标地址', dstAddr]]) {
+          const ci = addr.lastIndexOf(':');
+          const host = ci > 0 ? addr.slice(0, ci).trim() : '';
+          const portStr = ci > 0 ? addr.slice(ci + 1).trim() : '';
+          const port = Number(portStr);
+          if (!host || !/^\d+$/.test(portStr) || !Number.isInteger(port) || port < 1 || port > 65535) {
+            throw new Error(`第 ${idx + 1} 行${label}无效 (${addr})，需为 host:port 且端口 1-65535`);
+          }
+        }
+        out.push({ proto, bindAddr, dstAddr, comment });
+      });
+      return out;
     }
 
     // ---------- Style injection (@wgq/workbench-ui bridged to DSH --dsw-alias-*) ----------
@@ -341,7 +412,7 @@ window.__ModuleLoader__.load({
           const body = selectedAccount
             ? {
                 accountProfileId: selectedAccount.id,
-                endpoint: accountSuppliesEndpoint ? endpoint.trim() : endpoint.trim(),
+                endpoint: accountSuppliesEndpoint ? '' : endpoint.trim(),
                 name: name.trim(),
               }
             : { endpoint: endpoint.trim(), username: username.trim(), password, name: name.trim() };
@@ -377,7 +448,11 @@ window.__ModuleLoader__.load({
           h(AuthHubAccountPicker, {
             authHub,
             value: accountProfileId,
-            onChange: setAccountProfileId,
+            onChange: (nextId) => {
+              setAccountProfileId(nextId);
+              const picked = (authHub?.accounts || []).find((a) => a.id === nextId);
+              if (picked && picked.endpoint) setEndpoint('');
+            },
             onRefresh: onRefreshAuth,
           }),
           !accountSuppliesEndpoint ? h('div', { className: 'et-field' },
@@ -462,20 +537,20 @@ window.__ModuleLoader__.load({
       const remoteServerVip = remoteLocalPeer?.ipv4 || topo?.remote?.serverIpv4 || '-';
       const remotePorts = extractRemotePorts(topo, bypassMappings);
 
-      const bareIpOf = (v) => String(v || '').split('/')[0].trim();
-      const remoteServerBareIp = bareIpOf(remoteServerVip);
-      const localBareIp = bareIpOf(localNode?.ipv4);
-      const activePeers = localPeers.length ? localPeers : remotePeers;
+      const remoteServerBareIp = bareIpValue(remoteServerVip);
+      const localBareIp = bareIpValue(localNode?.ipv4);
+      const fromLocal = localPeers.length > 0;
+      const activePeers = fromLocal ? localPeers : remotePeers;
       const relayPeer = localPeers.find((p) => {
-        const pIp = bareIpOf(p.ipv4);
+        const pIp = bareIpValue(p.ipv4);
         return (remoteServerName && p.hostname === remoteServerName)
           || (remoteServerBareIp && pIp && pIp === remoteServerBareIp);
       });
       const otherPeers = activePeers.filter((p) => {
-        const pIp = bareIpOf(p.ipv4);
-        const isSelf = String(p.cost || '').toLowerCase() === 'local'
+        const pIp = bareIpValue(p.ipv4);
+        const isSelf = (fromLocal && String(p.cost || '').toLowerCase() === 'local')
           || (localBareIp && pIp && pIp === localBareIp)
-          || (localNode && p.hostname === localNode.hostname);
+          || (localNode?.hostname && p.hostname === localNode.hostname);
         const isServer = (remoteServerName && p.hostname === remoteServerName)
           || (remoteServerBareIp && pIp && pIp === remoteServerBareIp);
         return !isSelf && !isServer;
@@ -703,6 +778,30 @@ window.__ModuleLoader__.load({
 
       const active = items.find((x) => x.server.id === selectedId) || items[0] || null;
       const activeId = active?.server.id || '';
+      const activeUpdatedAt = active?.server.updatedAt || '';
+      const timersRef = useRef([]);
+
+      const scheduleMeshTimer = (fn, ms) => {
+        const t = setTimeout(() => {
+          timersRef.current = timersRef.current.filter((x) => x !== t);
+          fn();
+        }, ms);
+        timersRef.current.push(t);
+      };
+
+      const clearMeshTimers = () => {
+        timersRef.current.forEach((t) => clearTimeout(t));
+        timersRef.current = [];
+      };
+
+      useEffect(() => {
+        setPwModal(false);
+        setIpModal(null);
+        setFwdModal(null);
+        clearMeshTimers();
+        if (activeId) refreshTopology(activeId);
+        return () => clearMeshTimers();
+      }, [activeId]);
 
       useEffect(() => {
         if (!active) return;
@@ -714,22 +813,50 @@ window.__ModuleLoader__.load({
         setPortForwards((s.localPortForwards || [])
           .map((x) => `${x.proto || 'tcp'},${x.bindAddr},${x.dstAddr}${x.comment ? ',' + x.comment : ''}`)
           .join('\n'));
-        refreshTopology(s.id);
-      }, [activeId]);
+      }, [activeId, activeUpdatedAt]);
 
       useEffect(() => {
-        if (!activeId || subtab !== 'topo' || !livePoll) return;
-        const timer = setInterval(() => { refreshTopology(activeId); }, 3000);
-        return () => clearInterval(timer);
+        if (!activeId || subtab !== 'topo' || !livePoll) return undefined;
+        let cancelled = false;
+        let timerId = null;
+        const schedule = (delay) => {
+          if (cancelled) return;
+          clearTimeout(timerId);
+          timerId = setTimeout(async () => {
+            if (cancelled) return;
+            if (typeof document === 'undefined' || !document.hidden) {
+              await refreshTopology(activeId, { silent: true });
+            }
+            if (!cancelled && (typeof document === 'undefined' || !document.hidden)) {
+              schedule(3000);
+            }
+          }, delay);
+        };
+        const onVis = () => {
+          if (!cancelled && typeof document !== 'undefined' && !document.hidden) {
+            schedule(200);
+          }
+        };
+        schedule(3000);
+        if (typeof document !== 'undefined') {
+          document.addEventListener('visibilitychange', onVis);
+        }
+        return () => {
+          cancelled = true;
+          clearTimeout(timerId);
+          if (typeof document !== 'undefined') {
+            document.removeEventListener('visibilitychange', onVis);
+          }
+        };
       }, [activeId, subtab, livePoll]);
 
       const doJoin = async (id) => {
         setBusyId(id);
         try {
-          await apiFetch(`${API}/servers/${id}/mesh/join`, { method: 'POST' });
+          await apiFetch(`${API}/servers/${encodeURIComponent(id)}/mesh/join`, { method: 'POST' });
           showToast('已加入共享 EasyTier 内网，正在协商 P2P 直连');
           await refreshAll();
-          setTimeout(() => refreshTopology(id), 1200);
+          scheduleMeshTimer(() => refreshTopology(id, { silent: true }), 1200);
         } catch (err) {
           showToast(err.message, 'err');
         } finally {
@@ -740,9 +867,10 @@ window.__ModuleLoader__.load({
       const doLeave = async (id) => {
         setBusyId(id);
         try {
-          await apiFetch(`${API}/servers/${id}/mesh/leave`, { method: 'POST' });
+          await apiFetch(`${API}/servers/${encodeURIComponent(id)}/mesh/leave`, { method: 'POST' });
           showToast('已断开共享内网');
           await refreshAll();
+          await refreshTopology(id, { silent: true });
         } catch (err) {
           showToast(err.message, 'err');
         } finally {
@@ -753,7 +881,10 @@ window.__ModuleLoader__.load({
       const doDelete = async (s) => {
         if (!confirm(`确定移除本地服务器记录 ${s.name || s.host}？`)) return;
         try {
-          await apiFetch(`${API}/servers/${s.id}`, { method: 'DELETE' });
+          await apiFetch(`${API}/servers/${encodeURIComponent(s.id)}`, { method: 'DELETE' });
+          const nextMap = { ...shared.topoMap };
+          delete nextMap[s.id];
+          shared.topoMap = nextMap;
           showToast('已移除本地记录');
           await refreshAll();
         } catch (err) {
@@ -765,12 +896,15 @@ window.__ModuleLoader__.load({
         e.preventDefault();
         if (!active) return;
         const cidrs = proxyCidrs.split(',').map((s) => s.trim()).filter(Boolean);
-        const forwards = portForwards.split('\n').map((l) => l.trim()).filter(Boolean).map((line) => {
-          const [proto, bindAddr, dstAddr, comment] = line.split(',').map((s) => (s || '').trim());
-          return { proto: proto || 'tcp', bindAddr, dstAddr, comment: comment || '' };
-        }).filter((x) => x.bindAddr && x.dstAddr);
+        let forwards;
         try {
-          const res = await apiFetch(`${API}/servers/${active.server.id}/mesh/prefs`, {
+          forwards = parseForwardLinesStrict(portForwards);
+        } catch (vErr) {
+          showToast(vErr.message, 'err');
+          return;
+        }
+        try {
+          const res = await apiFetch(`${API}/servers/${encodeURIComponent(active.server.id)}/mesh/prefs`, {
             method: 'PUT',
             body: {
               localNoTun: noTun,
@@ -786,7 +920,7 @@ window.__ModuleLoader__.load({
             showToast(res?.reloaded ? '已保存偏好并热重载 EasyTier 内网连接' : '已保存本机接入偏好');
           }
           await refreshAll();
-          if (res?.reloaded) setTimeout(() => refreshTopology(active.server.id), 1200);
+          if (res?.reloaded) scheduleMeshTimer(() => refreshTopology(active.server.id, { silent: true }), 1200);
         } catch (err) {
           showToast(err.message, 'err');
         }
@@ -813,15 +947,21 @@ window.__ModuleLoader__.load({
       };
 
       const openEditIpModal = (lease, isLocal, networkCidr) => {
-        const bare = String(lease.ipv4 || '').split('/')[0].trim();
+        const cidr = networkCidr || '10.144.0.0/24';
+        const { mask, maxHost } = cidrHostBounds(cidr);
+        const bare = bareIpValue(lease.ipv4);
         const parts = bare.split('.');
-        const cidrPrefix = String(networkCidr || '10.144.144.0/24').split('/')[0].split('.').slice(0, 3).join('.');
+        const cidrPrefix = String(cidr).split('/')[0].split('.').slice(0, 3).join('.');
         const prefix = parts.length === 4 ? parts.slice(0, 3).join('.') : cidrPrefix;
-        const hostOctet = parts.length === 4 ? parts[3] : '10';
+        const hostOctet = mask === 24 && parts.length === 4 ? parts[3] : bare;
         setIpModal({
+          deviceKey: lease.deviceKey || lease.deviceId,
           deviceId: lease.deviceId,
           hostname: lease.hostname || lease.deviceId,
           currentIp: lease.ipv4,
+          cidr,
+          mask,
+          maxHost,
           prefix,
           hostOctet,
           isLocal,
@@ -847,14 +987,19 @@ window.__ModuleLoader__.load({
       const toggleAutoRestoreForwards = async (nextVal) => {
         if (!active) return;
         try {
-          const res = await apiFetch(`${API}/servers/${active.server.id}/mesh/prefs`, {
+          const res = await apiFetch(`${API}/servers/${encodeURIComponent(active.server.id)}/mesh/prefs`, {
             method: 'PUT',
             body: { localAutoRestoreForwards: nextVal },
           });
-          showToast(nextVal
-            ? (res?.reloaded ? '已开启持久化端口转发并热重载生效' : '已开启持久化端口转发（入网后自动恢复）')
-            : (res?.reloaded ? '已暂停端口转发（规则已保留）' : '已关闭持久化端口转发（规则已保留）'));
+          if (res?.reloadError) {
+            showToast(`开关已保存，但热重载失败: ${res.reloadError}`, 'err');
+          } else {
+            showToast(nextVal
+              ? (res?.reloaded ? '已开启持久化端口转发并热重载生效' : '已开启持久化端口转发（入网后自动恢复）')
+              : (res?.reloaded ? '已暂停端口转发（规则已保留）' : '已关闭持久化端口转发（规则已保留）'));
+          }
           await refreshAll();
+          await refreshTopology(active.server.id, { silent: true });
         } catch (err) {
           showToast(err.message, 'err');
         }
@@ -868,13 +1013,18 @@ window.__ModuleLoader__.load({
         if (!confirm(`确定删除端口转发 ${target.bindAddr} → ${target.dstAddr}？`)) return;
         const next = existing.filter((_, i) => i !== idx);
         try {
-          const res = await apiFetch(`${API}/servers/${active.server.id}/mesh/prefs`, {
+          const res = await apiFetch(`${API}/servers/${encodeURIComponent(active.server.id)}/mesh/prefs`, {
             method: 'PUT',
             body: { localPortForwards: next },
           });
           setPortForwards(next.map((x) => `${x.proto || 'tcp'},${x.bindAddr},${x.dstAddr}${x.comment ? ',' + x.comment : ''}`).join('\n'));
-          showToast(res?.reloaded ? '已删除转发规则并热重载' : '已删除转发规则');
+          if (res?.reloadError) {
+            showToast(`规则已删除，但热重载失败: ${res.reloadError}`, 'err');
+          } else {
+            showToast(res?.reloaded ? '已删除转发规则并热重载' : '已删除转发规则');
+          }
           await refreshAll();
+          await refreshTopology(active.server.id, { silent: true });
         } catch (err) {
           showToast(err.message, 'err');
         }
@@ -883,20 +1033,32 @@ window.__ModuleLoader__.load({
       const submitEditIp = async (e) => {
         e.preventDefault();
         if (!active || !ipModal) return;
-        const hostNum = Number.parseInt(String(ipModal.hostOctet || '').trim(), 10);
-        if (!Number.isInteger(hostNum) || hostNum < 2 || hostNum > 254) {
-          showToast('请输入合法主机号 (2 - 254)', 'err');
+        const rawInput = String(ipModal.hostOctet || '').trim();
+        let reqBody;
+        if (/^\d+$/.test(rawInput)) {
+          const hostNum = Number(rawInput);
+          const maxHost = ipModal.maxHost || 254;
+          if (!Number.isInteger(hostNum) || hostNum < 2 || hostNum > maxHost) {
+            showToast(`请输入合法主机号 (2 - ${maxHost})`, 'err');
+            return;
+          }
+          reqBody = { host: hostNum };
+        } else if (/^\d+\.\d+\.\d+\.\d+(\/\d+)?$/.test(rawInput)) {
+          reqBody = { ipv4: rawInput };
+        } else {
+          showToast('请输入纯数字主机号或完整 IPv4 地址', 'err');
           return;
         }
         setIpBusy(true);
         try {
-          const oldBare = String(ipModal.currentIp || '').split('/')[0].trim();
-          const res = await apiFetch(`${API}/servers/${active.server.id}/mesh/leases/${encodeURIComponent(ipModal.deviceId)}`, {
+          const oldBare = bareIpValue(ipModal.currentIp);
+          const leaseTarget = ipModal.deviceKey || ipModal.deviceId;
+          const res = await apiFetch(`${API}/servers/${encodeURIComponent(active.server.id)}/mesh/leases/${encodeURIComponent(leaseTarget)}`, {
             method: 'PUT',
-            body: { host: hostNum },
+            body: reqBody,
           });
-          const nextIp = res?.lease?.ipv4 || `${ipModal.prefix}.${hostNum}/24`;
-          const newBare = String(nextIp).split('/')[0].trim();
+          const nextIp = res?.lease?.ipv4 || rawInput;
+          const newBare = bareIpValue(nextIp);
 
           // Sync any local port-forward rules targeting the old fixed IP
           let syncedFwdCount = 0;
@@ -911,10 +1073,11 @@ window.__ModuleLoader__.load({
               return f;
             });
             if (syncedFwdCount > 0) {
-              await apiFetch(`${API}/servers/${active.server.id}/mesh/prefs`, {
+              const pRes = await apiFetch(`${API}/servers/${encodeURIComponent(active.server.id)}/mesh/prefs`, {
                 method: 'PUT',
                 body: { localPortForwards: updatedFwds },
               });
+              if (pRes?.reloadError) showToast(`转发目标 IP 已同步，但热重载失败: ${pRes.reloadError}`, 'err');
               setPortForwards(updatedFwds.map((x) => `${x.proto || 'tcp'},${x.bindAddr},${x.dstAddr}${x.comment ? ',' + x.comment : ''}`).join('\n'));
             }
           }
@@ -925,7 +1088,7 @@ window.__ModuleLoader__.load({
             ? `本机固定 IP 已更新为 ${nextIp} 并热重载生效${syncNote}`
             : `固定 IP 已更新为 ${nextIp}（目标设备 30 秒内自动同步）${syncNote}`);
           await refreshAll();
-          setTimeout(() => refreshTopology(active.server.id), 1000);
+          scheduleMeshTimer(() => refreshTopology(active.server.id, { silent: true }), 1000);
         } catch (err) {
           showToast(err.message, 'err');
         } finally {
@@ -937,19 +1100,21 @@ window.__ModuleLoader__.load({
         if (!active) return;
         if (!confirm(`确定释放设备 ${lease.hostname || lease.deviceId} 占用的固定 IP (${lease.ipv4})？`)) return;
         try {
-          await apiFetch(`${API}/servers/${active.server.id}/mesh/leases/${encodeURIComponent(lease.deviceId)}`, {
+          const leaseTarget = lease.deviceKey || lease.deviceId;
+          await apiFetch(`${API}/servers/${encodeURIComponent(active.server.id)}/mesh/leases/${encodeURIComponent(leaseTarget)}`, {
             method: 'DELETE',
           });
           showToast(`已释放固定 IP ${lease.ipv4}`);
-          await refreshTopology(active.server.id);
+          await refreshAll();
+          await refreshTopology(active.server.id, { silent: true });
         } catch (err) {
           showToast(err.message, 'err');
         }
       };
 
       const openForwardModal = (hostname, rawIp) => {
-        const targetIp = String(rawIp || '').split('/')[0].trim();
-        if (!targetIp || targetIp === '-') return;
+        const targetIp = bareIpValue(rawIp);
+        if (!targetIp) return;
         setFwdModal({
           hostname: hostname || targetIp,
           targetIp,
@@ -958,45 +1123,55 @@ window.__ModuleLoader__.load({
           localPort: nextFreeLocalPort(22118),
           remotePort: '21118',
           comment: `rustdesk-${hostname || targetIp}`,
-          persistAutoRestore: true,
+          persistAutoRestore: active?.server?.localAutoRestoreForwards !== false,
         });
       };
 
       const submitForward = async (e) => {
         e.preventDefault();
         if (!active || !fwdModal) return;
-        const bindAddr = `${String(fwdModal.bindHost || '127.0.0.1').trim()}:${String(fwdModal.localPort || '').trim()}`;
-        const dstAddr = `${fwdModal.targetIp}:${String(fwdModal.remotePort || '').trim()}`;
-        if (!fwdModal.localPort || !fwdModal.remotePort) {
-          showToast('请填写本地端口与目标端口', 'err');
+        const lp = Number(String(fwdModal.localPort || '').trim());
+        const rp = Number(String(fwdModal.remotePort || '').trim());
+        if (!Number.isInteger(lp) || lp < 1 || lp > 65535 || !Number.isInteger(rp) || rp < 1 || rp > 65535) {
+          showToast('本地端口与目标端口必须为 1-65535 的整数', 'err');
           return;
         }
+        const proto = String(fwdModal.proto || 'tcp').toLowerCase();
+        const bindAddr = `${String(fwdModal.bindHost || '127.0.0.1').trim()}:${lp}`;
+        const dstAddr = `${fwdModal.targetIp}:${rp}`;
         setFwdBusy(true);
         try {
           const existing = Array.isArray(active.server.localPortForwards) ? active.server.localPortForwards : [];
           const next = [
-            ...existing.filter((f) => !(f.proto === fwdModal.proto && f.bindAddr === bindAddr)),
+            ...existing.filter((f) => !((f.proto || 'tcp').toLowerCase() === proto && f.bindAddr === bindAddr)),
             {
-              proto: fwdModal.proto || 'tcp',
+              proto,
               bindAddr,
               dstAddr,
               comment: String(fwdModal.comment || '').trim(),
             },
           ];
-          const res = await apiFetch(`${API}/servers/${active.server.id}/mesh/prefs`, {
+          const autoRestore = fwdModal.persistAutoRestore !== false;
+          const res = await apiFetch(`${API}/servers/${encodeURIComponent(active.server.id)}/mesh/prefs`, {
             method: 'PUT',
             body: {
               localPortForwards: next,
-              localAutoRestoreForwards: fwdModal.persistAutoRestore !== false,
+              localAutoRestoreForwards: autoRestore,
             },
           });
           setFwdModal(null);
           setPortForwards(next.map((x) => `${x.proto || 'tcp'},${x.bindAddr},${x.dstAddr}${x.comment ? ',' + x.comment : ''}`).join('\n'));
-          showToast(res?.reloaded
-            ? `已持久化转发 ${bindAddr} -> ${dstAddr} 并生效（重启自动恢复）`
-            : `已保存持久转发 ${bindAddr} -> ${dstAddr}（加入内网后自动生效）`);
+          if (res?.reloadError) {
+            showToast(`规则已保存，但热重载失败: ${res.reloadError}`, 'err');
+          } else if (!autoRestore) {
+            showToast(`已保存转发规则 ${bindAddr} -> ${dstAddr}（全局持久化转发当前处于暂停状态）`);
+          } else {
+            showToast(res?.reloaded
+              ? `已持久化转发 ${bindAddr} -> ${dstAddr} 并生效（重启自动恢复）`
+              : `已保存持久转发 ${bindAddr} -> ${dstAddr}（加入内网后自动生效）`);
+          }
           await refreshAll();
-          if (res?.reloaded) setTimeout(() => refreshTopology(active.server.id), 1000);
+          if (res?.reloaded) scheduleMeshTimer(() => refreshTopology(active.server.id, { silent: true }), 1000);
         } catch (err) {
           showToast(err.message, 'err');
         } finally {
@@ -1008,7 +1183,7 @@ window.__ModuleLoader__.load({
         e.preventDefault();
         if (!active) return;
         try {
-          await apiFetch(`${API}/servers/${active.server.id}/password`, {
+          await apiFetch(`${API}/servers/${encodeURIComponent(active.server.id)}/password`, {
             method: 'POST',
             body: { oldPassword: oldPw, newPassword: newPw },
           });
@@ -1033,29 +1208,36 @@ window.__ModuleLoader__.load({
       const topo = topoMap[activeId] || {};
       const localPeers = topo.local?.peers || [];
       const remotePeers = topo.remote?.topology?.peers || [];
-      const peers = localPeers.length ? localPeers : remotePeers;
+      const fromLocal = localPeers.length > 0;
+      const peers = fromLocal ? localPeers : remotePeers;
+      const localNode = localPeers.find((p) => String(p.cost || '').toLowerCase() === 'local');
       const leases = Array.isArray(topo.remote?.leases) ? topo.remote.leases : [];
       const localDeviceId = topo.host?.deviceId || '';
-      const networkCidr = topo.remote?.networkCidr || '10.144.144.0/24';
-      const bareIp = (v) => String(v || '').split('/')[0].trim();
+      const networkCidr = topo.remote?.networkCidr || '10.144.0.0/24';
+      const s = active.server;
+      const r = active.runner || {};
       const leaseByIp = new Map();
       leases.forEach((l) => {
-        const ip = bareIp(l.ipv4);
+        const ip = bareIpValue(l.ipv4);
         if (ip) leaseByIp.set(ip, l);
       });
       const seenLeaseKeys = new Set();
-      const mergedRows = peers.map((p) => {
-        const ip = bareIp(p.ipv4);
+      const mergedRows = peers.map((p, idx) => {
+        const ip = bareIpValue(p.ipv4);
         const lease = leaseByIp.get(ip) || null;
         if (lease) seenLeaseKeys.add(lease.deviceKey || lease.deviceId);
+        const leaseMatchesLocal = Boolean(
+          lease && localDeviceId && lease.deviceId === localDeviceId
+          && (!lease.username || lease.username === s.username),
+        );
         return {
-          key: `peer-${ip || p.hostname}`,
+          key: `peer-${ip || p.hostname || idx}-${idx}`,
           online: true,
           peer: p,
           lease,
           hostname: p.hostname || lease?.hostname || '-',
           ipv4: ip || '-',
-          isLocal: Boolean(p.cost === 'Local' || (lease && localDeviceId && lease.deviceId === localDeviceId)),
+          isLocal: Boolean((fromLocal && String(p.cost || '').toLowerCase() === 'local') || leaseMatchesLocal),
         };
       });
       leases.forEach((l) => {
@@ -1067,16 +1249,16 @@ window.__ModuleLoader__.load({
           peer: null,
           lease: l,
           hostname: l.hostname || l.deviceId || '-',
-          ipv4: bareIp(l.ipv4) || '-',
-          isLocal: Boolean(localDeviceId && l.deviceId === localDeviceId),
+          ipv4: bareIpValue(l.ipv4) || '-',
+          isLocal: Boolean(localDeviceId && l.deviceId === localDeviceId && (!l.username || l.username === s.username)),
         });
       });
       const directCount = peers.filter((p) => p.isDirectP2p).length;
-      const s = active.server;
-      const r = active.runner || {};
-      const forwardedIps = new Set(
-        (s.localPortForwards || []).map((f) => splitHostPort(f.dstAddr).host).filter(Boolean),
-      );
+      const fwdCountByIp = new Map();
+      (s.localPortForwards || []).forEach((f) => {
+        const ip = splitHostPort(f.dstAddr).host;
+        if (ip && ip !== '-') fwdCountByIp.set(ip, (fwdCountByIp.get(ip) || 0) + 1);
+      });
 
       return h('div', { className: 'et-stack' },
         h('div', { className: 'et-card-grid' },
@@ -1146,7 +1328,7 @@ window.__ModuleLoader__.load({
             ),
             h('div', { className: 'et-stat' },
               h('div', { className: 'et-xs et-muted' }, '本机虚拟 IP'),
-              h('div', { className: 'et-stat-val et-mono' }, s.assignedIpv4 || 'DHCP'),
+              h('div', { className: 'et-stat-val et-mono' }, localNode?.ipv4 || s.assignedIpv4 || 'DHCP'),
             ),
             h('div', { className: 'et-stat' },
               h('div', { className: 'et-xs et-muted' }, '在线成员节点'),
@@ -1167,7 +1349,7 @@ window.__ModuleLoader__.load({
           subtab === 'topo' ? h('div', { className: 'et-stack' },
             h(MeshFlowDiagram, {
               server: s,
-              runner: topo.runner || r,
+              runner: topo.runner ? { ...topo.runner, running: Boolean(r.running) } : r,
               topo,
               livePoll,
               onToggleLive: () => setLivePoll((v) => !v),
@@ -1191,12 +1373,14 @@ window.__ModuleLoader__.load({
                     : mergedRows.map((row) => {
                         const p = row.peer;
                         const l = row.lease;
+                        const fwdCount = fwdCountByIp.get(row.ipv4) || 0;
                         return h('tr', { key: row.key },
                           h('td', null,
                             h('div', { className: 'et-row' },
                               h('span', { className: 'et-strong' }, row.hostname),
                               row.isLocal ? h('span', { className: 'et-badge et-badge-info' }, '本机') : null,
                               l?.pinned ? h('span', { className: 'et-badge et-badge-ok' }, '固定') : null,
+                              fwdCount > 0 ? h('span', { className: 'et-badge et-badge-subtle' }, `已转发 ${fwdCount}`) : null,
                             ),
                             l ? h('div', { className: 'et-xs et-muted et-mono' }, `${l.username || ''} · ${String(l.deviceId || '').slice(0, 8)}`) : null,
                           ),
@@ -1214,13 +1398,13 @@ window.__ModuleLoader__.load({
                               : h('span', { className: 'et-badge et-badge-subtle' }, '离线租约'),
                           ),
                           h('td', { className: 'et-mono' }, row.online ? (p?.latencyMs || '-') : '-'),
-                          h('td', { className: 'et-xs et-muted et-mono' }, row.online ? `${p?.natType || '-'} · ${p?.tunnelProto || '-'}` : (l?.lastSeenAt ? `上次在线 ${String(l.lastSeenAt).slice(5, 16).replace('T', ' ')}` : '离线')),
+                          h('td', { className: 'et-xs et-muted et-mono' }, row.online ? `${p?.natType || '-'} · ${p?.tunnelProto || '-'}` : formatLocalLastSeen(l?.lastSeenAt)),
                           h('td', { className: 'et-mono et-xs' }, row.online ? `${p?.rxBytes || '0'} / ${p?.txBytes || '0'}` : '-'),
                           h('td', null,
                             h('div', { className: 'et-actions' },
                               l ? h('button', { type: 'button', className: 'et-btn et-btn-xs', onClick: () => openEditIpModal(l, row.isLocal, networkCidr) }, '修改 IP') : null,
-                              (!row.isLocal && row.ipv4 && row.ipv4 !== '-' && !forwardedIps.has(row.ipv4))
-                                ? h('button', { type: 'button', className: 'et-btn et-btn-xs', onClick: () => openForwardModal(row.hostname, row.ipv4) }, '转发')
+                              (!row.isLocal && row.ipv4 && row.ipv4 !== '-')
+                                ? h('button', { type: 'button', className: 'et-btn et-btn-xs', onClick: () => openForwardModal(row.hostname, row.ipv4) }, fwdCount > 0 ? '+ 转发' : '转发')
                                 : null,
                               (l && !row.online)
                                 ? h('button', { type: 'button', className: 'et-btn et-btn-danger et-btn-xs', onClick: () => releaseLease(l) }, '释放 IP')
@@ -1384,19 +1568,26 @@ window.__ModuleLoader__.load({
         },
           h('form', { id: 'dshEtdeckEditIpForm', className: 'et-stack', onSubmit: submitEditIp },
             h('div', { className: 'et-field' },
-              h('label', { className: 'et-label' }, '固定虚拟 IP（修改最后一位主机号）'),
-              h('div', { className: 'et-row' },
-                h('span', { className: 'et-mono et-strong' }, `${ipModal.prefix}.`),
-                h('input', {
-                  className: 'et-input et-mono',
-                  type: 'number',
-                  min: 2,
-                  max: 254,
-                  required: true,
-                  value: ipModal.hostOctet,
-                  onChange: (e) => setIpModal({ ...ipModal, hostOctet: e.target.value }),
-                }),
-              ),
+              h('label', { className: 'et-label' }, ipModal.mask === 24 ? `固定虚拟 IP（填主机号 2-${ipModal.maxHost} 或完整 IPv4）` : `固定虚拟 IP（网段 ${ipModal.cidr}，请填完整 IPv4）`),
+              ipModal.mask === 24
+                ? h('div', { className: 'et-row' },
+                    h('span', { className: 'et-mono et-strong' }, `${ipModal.prefix}.`),
+                    h('input', {
+                      className: 'et-input et-mono',
+                      type: 'text',
+                      required: true,
+                      value: ipModal.hostOctet,
+                      onChange: (e) => setIpModal({ ...ipModal, hostOctet: e.target.value }),
+                    }),
+                  )
+                : h('input', {
+                    className: 'et-input et-mono',
+                    type: 'text',
+                    required: true,
+                    placeholder: '例如 10.144.1.20',
+                    value: ipModal.hostOctet,
+                    onChange: (e) => setIpModal({ ...ipModal, hostOctet: e.target.value }),
+                  }),
               h('div', { className: 'et-xs et-muted' }, ipModal.isLocal
                 ? '本机保存后将自动重写配置并平滑热重载 easytier-core。'
                 : '远端设备将在下一次 30 秒心跳同步时自动切换，也可在远端手动点重新加入立即生效。'),
@@ -1454,10 +1645,10 @@ window.__ModuleLoader__.load({
             ),
             h('div', { className: 'et-subcard et-row et-between' },
               h('div', null,
-                h('div', { className: 'et-strong' }, '启用持久化转发（重启 etdeck 自动恢复）'),
-                h('div', { className: 'et-xs et-muted' }, '开启后重启本机 etdeck 自动恢复此端口映射，RustDesk / RDP 直连本地端口即可。'),
+                h('div', { className: 'et-strong' }, '本服务器全局持久化转发开关（重启 etdeck 自动恢复）'),
+                h('div', { className: 'et-xs et-muted' }, '控制当前服务器下所有端口转发规则的生效与自动恢复；关闭将暂停该服务器全部转发规则。'),
               ),
-              h(Switch, { checked: fwdModal.persistAutoRestore !== false, onChange: (v) => setFwdModal({ ...fwdModal, persistAutoRestore: v }), label: '切换持久化端口转发' }),
+              h(Switch, { checked: fwdModal.persistAutoRestore !== false, onChange: (v) => setFwdModal({ ...fwdModal, persistAutoRestore: v }), label: '切换服务器持久化端口转发' }),
             ),
           ),
         ) : null,
@@ -1499,6 +1690,7 @@ window.__ModuleLoader__.load({
               sudoPassword: form.sudoPassword,
               sshKey: form.sshKey,
               sshKeyPass: form.sshKeyPass,
+              useLocalAgent: !form.sshPassword && !String(form.sshKey || '').trim(),
             }),
         hubPort: Number(form.hubPort || 18500),
         relayPort: Number(form.relayPort || 11010),
@@ -1708,6 +1900,7 @@ window.__ModuleLoader__.load({
                   sudoPassword: form.sudoPassword,
                   sshKey: form.sshKey,
                   sshKeyPass: form.sshKeyPass,
+                  useLocalAgent: !form.sshPassword && !String(form.sshKey || '').trim(),
                 }),
             ...(selectedAccount
               ? { accountProfileId: selectedAccount.id }
@@ -1721,7 +1914,10 @@ window.__ModuleLoader__.load({
           });
           setOutput(JSON.stringify(res, null, 2));
           if (res.server) shared.selectedId = res.server.id;
-          showToast(`已通过 SSH 注册 ${res.register.user.role} 账号 ${res.register.user.username} 并自动登录`);
+          const loginNote = res.server
+            ? '并已自动登录'
+            : (res.register?.autoLoginError ? `（自动登录失败: ${res.register.autoLoginError}）` : '（请手动登录）');
+          showToast(`已通过 SSH 注册 ${res.register.user.role} 账号 ${res.register.user.username} ${loginNote}`);
           await refreshAll();
         } catch (err) {
           setOutput(`注册失败: ${err.message}`);
@@ -1825,15 +2021,24 @@ window.__ModuleLoader__.load({
       const active = items.find((x) => x.server.id === selectedId) || items[0] || null;
       const isAdmin = Boolean(active && active.server.loggedIn && active.server.role === 'admin');
       const sid = active?.server.id || '';
+      const adminReqRef = useRef(0);
 
       const loadAdmin = useCallback(async () => {
+        setCfg(null);
+        setUsers([]);
+        setRawToml('');
+        setSvcState('');
+        setSrvLogs('点击「刷新日志」加载远端 easytier-server 日志。');
         if (!isAdmin || !sid) return;
+        const reqId = ++adminReqRef.current;
+        const encSid = encodeURIComponent(sid);
         try {
           const [cfgRes, usersRes, rawRes] = await Promise.all([
-            apiFetch(`${API}/servers/${sid}/admin/mesh-config`),
-            apiFetch(`${API}/servers/${sid}/admin/users`),
-            apiFetch(`${API}/servers/${sid}/admin/raw-config`),
+            apiFetch(`${API}/servers/${encSid}/admin/mesh-config`),
+            apiFetch(`${API}/servers/${encSid}/admin/users`),
+            apiFetch(`${API}/servers/${encSid}/admin/raw-config`),
           ]);
+          if (adminReqRef.current !== reqId) return;
           const c = cfgRes.config || {};
           setSvcState(cfgRes.serviceState || 'unknown');
           setCfg({
@@ -1844,6 +2049,7 @@ window.__ModuleLoader__.load({
           setUsers(usersRes.users || []);
           setRawToml(rawRes.content || '');
         } catch (err) {
+          if (adminReqRef.current !== reqId) return;
           showToast(err.message, 'err');
         }
       }, [isAdmin, sid]);
@@ -1858,12 +2064,14 @@ window.__ModuleLoader__.load({
         );
       }
 
+      const encSid = encodeURIComponent(sid);
+
       const saveConfig = async (e) => {
         e.preventDefault();
         if (!cfg) return;
         setBusy(true);
         try {
-          await apiFetch(`${API}/servers/${sid}/admin/mesh-config`, {
+          await apiFetch(`${API}/servers/${encSid}/admin/mesh-config`, {
             method: 'PUT',
             body: {
               publicHost: cfg.publicHost,
@@ -1892,7 +2100,7 @@ window.__ModuleLoader__.load({
       const rotateSecret = async () => {
         if (!confirm('确定轮换共享内网密钥？在线有效成员将自动同步重连，被停用账号将被立即踢出。')) return;
         try {
-          await apiFetch(`${API}/servers/${sid}/admin/rotate-secret`, { method: 'POST' });
+          await apiFetch(`${API}/servers/${encSid}/admin/rotate-secret`, { method: 'POST' });
           showToast('共享内网密钥已轮换');
           await loadAdmin();
         } catch (err) { showToast(err.message, 'err'); }
@@ -1900,7 +2108,7 @@ window.__ModuleLoader__.load({
 
       const serviceAction = async (action) => {
         try {
-          const res = await apiFetch(`${API}/servers/${sid}/admin/service/${action}`, { method: 'POST' });
+          const res = await apiFetch(`${API}/servers/${encSid}/admin/service/${encodeURIComponent(action)}`, { method: 'POST' });
           setSvcState(res.serviceState || action);
           showToast(`远端 easytier-server 已执行 ${action}`);
         } catch (err) { showToast(err.message, 'err'); }
@@ -1909,7 +2117,7 @@ window.__ModuleLoader__.load({
       const createMember = async (e) => {
         e.preventDefault();
         try {
-          await apiFetch(`${API}/servers/${sid}/admin/users`, {
+          await apiFetch(`${API}/servers/${encSid}/admin/users`, {
             method: 'POST',
             body: { ...memberForm, role: 'user' },
           });
@@ -1922,11 +2130,15 @@ window.__ModuleLoader__.load({
       const toggleMember = async (u) => {
         const nextDisabled = !u.disabled;
         try {
-          await apiFetch(`${API}/servers/${sid}/admin/users/${u.id}`, {
+          const res = await apiFetch(`${API}/servers/${encSid}/admin/users/${encodeURIComponent(u.id)}`, {
             method: 'PUT',
             body: { disabled: nextDisabled, rotateSecretOnDisable: true },
           });
-          showToast(nextDisabled ? '已停用成员并自动轮换内网密钥' : '已重新启用成员');
+          if (res?.rotateError) {
+            showToast(`成员状态已更新，但密钥轮换失败: ${res.rotateError}`, 'err');
+          } else {
+            showToast(nextDisabled ? '已停用成员并自动轮换内网密钥' : '已重新启用成员');
+          }
           await loadAdmin();
         } catch (err) { showToast(err.message, 'err'); }
       };
@@ -1934,22 +2146,28 @@ window.__ModuleLoader__.load({
       const deleteMember = async (u) => {
         if (!confirm(`确定删除账号 ${u.username}？删除后将自动轮换共享内网密钥。`)) return;
         try {
-          await apiFetch(`${API}/servers/${sid}/admin/users/${u.id}?rotate=true`, { method: 'DELETE' });
-          showToast('已删除账号并轮换内网密钥');
+          const res = await apiFetch(`${API}/servers/${encSid}/admin/users/${encodeURIComponent(u.id)}?rotate=true`, { method: 'DELETE' });
+          if (res?.rotateError) {
+            showToast(`账号已删除，但密钥轮换失败: ${res.rotateError}`, 'err');
+          } else {
+            showToast('已删除账号并轮换内网密钥');
+          }
           await loadAdmin();
         } catch (err) { showToast(err.message, 'err'); }
       };
 
       const loadLogs = async () => {
+        const reqId = adminReqRef.current;
         try {
-          const res = await apiFetch(`${API}/servers/${sid}/admin/logs?lines=160`);
+          const res = await apiFetch(`${API}/servers/${encSid}/admin/logs?lines=160`);
+          if (adminReqRef.current !== reqId) return;
           setSrvLogs(res.logs || '暂无日志');
         } catch (err) { showToast(err.message, 'err'); }
       };
 
       const saveRawToml = async () => {
         try {
-          await apiFetch(`${API}/servers/${sid}/admin/raw-config`, {
+          await apiFetch(`${API}/servers/${encSid}/admin/raw-config`, {
             method: 'PUT',
             body: { content: rawToml, restart: true },
           });

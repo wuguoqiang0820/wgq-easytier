@@ -6,11 +6,11 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
+	"wgq-easytier/internal/atomicfile"
 	"wgq-easytier/internal/easytier"
 )
 
@@ -95,14 +95,7 @@ func (o *localEasyTierOps) WriteConfig(content string) error {
 		return err
 	}
 	cfg := o.srv.configSnapshot()
-	if err := os.MkdirAll(filepath.Dir(cfg.EasyTierConfigPath), 0o755); err != nil {
-		return err
-	}
-	tmp := cfg.EasyTierConfigPath + ".tmp"
-	if err := os.WriteFile(tmp, []byte(content), 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, cfg.EasyTierConfigPath)
+	return atomicfile.WriteFile(cfg.EasyTierConfigPath, []byte(content), 0o600)
 }
 
 func (o *localEasyTierOps) InspectTopology(ctx context.Context) easytier.MeshTopology {

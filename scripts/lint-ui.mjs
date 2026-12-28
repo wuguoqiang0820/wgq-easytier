@@ -7,8 +7,11 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const candidates = [
   path.join(ROOT, 'node_modules', '@wgq', 'workbench-ui', 'bin', 'workbench-ui-lint.mjs'),
-  path.resolve(ROOT, '..', 'workbench-ui-kit', 'bin', 'workbench-ui-lint.mjs'),
 ];
+// Allow sibling checkout only in local non-CI dev (or explicit WORKBENCH_UI_LOCAL=1).
+if (process.env.WORKBENCH_UI_LOCAL === '1' || (!process.env.CI && process.env.WORKBENCH_UI_LOCAL !== '0')) {
+  candidates.push(path.resolve(ROOT, '..', 'workbench-ui-kit', 'bin', 'workbench-ui-lint.mjs'));
+}
 
 const linter = candidates.find((p) => fs.existsSync(p));
 if (!linter) {

@@ -6,11 +6,12 @@
  * - Zero boot overhead: does NOT spawn child processes when DSH boots.
  * - Lifecycle decoupled: DSH restart or shutdown NEVER kills the independent
  *   `etdeck serve` daemon or running EasyTier shared-intranet tunnels.
- * - Strict authentication isolation: DSH `Cookie` and `Authorization` headers
- *   are ALWAYS stripped before forwarding to `etdeck`. EasyTier login never
+ * - Strict authentication isolation: DSH `Cookie`, `Authorization`, and `X-DSH-*`
+ *   headers are ALWAYS stripped before forwarding to `etdeck`. EasyTier login never
  *   reuses DSH credentials or sessions.
  */
 import { execFile, spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
@@ -34,6 +35,8 @@ export const API_PREFIX = '/api/etdeck';
 const DEFAULT_TARGET_URL = 'http://127.0.0.1:18510';
 const SYSTEMD_UNIT_NAME = 'etdeck.service';
 const AUTH_CONSUMER_ID = 'dsh-etdeck';
+const MAX_KEY_FILE_BYTES = 64 * 1024;
+const MAX_HEALTH_BODY_BYTES = 16 * 1024;
 
 const AUTH_SSH_INJECT_ROUTES = new Map([
   ['/api/v1/deploy/scan', 'ssh.scan'],
@@ -42,6 +45,18 @@ const AUTH_SSH_INJECT_ROUTES = new Map([
   ['/api/v1/deploy/register-admin', 'ssh.register-admin'],
 ]);
 const AUTH_ACCOUNT_LOGIN_ROUTE = '/api/v1/servers/login';
+
+const HOP_BY_HOP_HEADERS = new Set([
+  'connection',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'proxy-connection',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'upgrade',
+]);
 
 function expandHomeKeyPath(rawPath) {
   const s = String(rawPath || '').trim();
@@ -90,19 +105,34 @@ function formatHostPort(hostname, port) {
   return clean.includes(':') ? `[${clean}]:${port}` : `${clean}:${port}`;
 }
 
-function quoteSystemdArg(val) {
+function quoteSystemdEnvArg(val) {
   const s = String(val ?? '');
-  if (/[\r\n\0]/.test(s)) throw new Error('路径包含非法控制字符');
+  if (/[\r\n\0]/.test(s)) throw new Error('环境变量包含非法控制字符');
   return `"${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/%/g, '%%')}"`;
 }
 
+function quoteSystemdExecArg(val) {
+  const s = String(val ?? '');
+  if (/[\r\n\0]/.test(s)) throw new Error('命令行参数包含非法控制字符');
+  // systemd ExecStart= expands $VAR / ${VAR} even inside double quotes, so escape $ -> $$.
+  return `"${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/%/g, '%%').replace(/\$/g, () => '$$')}"`;
+}
+
 export function escapeSystemdPath(val) {
-  const s = String(val ?? '').trim();
-  if (!s || /[\r\n\0]/.test(s)) throw new Error('路径包含非法控制字符');
-  return s.replace(/%/g, '%%');
+  const raw = String(val ?? '').trim();
+  if (!raw || /[\r\n\0]/.test(raw)) throw new Error('路径包含非法控制字符');
+  if (raw.endsWith('\\')) throw new Error('路径不能以反斜杠结尾');
+  if (raw.startsWith('-') || raw.startsWith('~')) throw new Error('路径必须为绝对路径');
+  const abs = path.resolve(raw);
+  if (!path.isAbsolute(abs) || abs.endsWith('\\')) throw new Error('路径必须为有效绝对路径');
+  return abs.replace(/%/g, '%%');
 }
 
 export function renderSystemdUnit({ workingDir, dataDir, bundledDir, bin, listenAddr }) {
+  const absBin = path.resolve(String(bin || ''));
+  const absDataDir = path.resolve(String(dataDir || ''));
+  const absBundledDir = path.resolve(String(bundledDir || ''));
+  if (!path.isAbsolute(absBin)) throw new Error('ExecStart 二进制路径必须为绝对路径');
   return [
     '[Unit]',
     'Description=wgq-easytier (ETDeck) local control plane and shared mesh client',
@@ -111,9 +141,9 @@ export function renderSystemdUnit({ workingDir, dataDir, bundledDir, bin, listen
     '[Service]',
     'Type=simple',
     `WorkingDirectory=${escapeSystemdPath(workingDir)}`,
-    `Environment=${quoteSystemdArg(`ETDECK_HOME=${dataDir}`)}`,
-    `Environment=${quoteSystemdArg(`ETDECK_BUNDLE_DIR=${bundledDir}`)}`,
-    `ExecStart=${quoteSystemdArg(bin)} serve --addr ${quoteSystemdArg(listenAddr)} --home ${quoteSystemdArg(dataDir)}`,
+    `Environment=${quoteSystemdEnvArg(`ETDECK_HOME=${absDataDir}`)}`,
+    `Environment=${quoteSystemdEnvArg(`ETDECK_BUNDLE_DIR=${absBundledDir}`)}`,
+    `ExecStart=${quoteSystemdExecArg(absBin)} serve --addr ${quoteSystemdExecArg(listenAddr)} --home ${quoteSystemdExecArg(absDataDir)}`,
     'Restart=on-failure',
     'RestartSec=3s',
     '',
@@ -127,7 +157,10 @@ function runCmd(cmd, args, timeoutMs = 8000) {
   return new Promise((resolve, reject) => {
     execFile(cmd, args, { timeout: timeoutMs, encoding: 'utf8' }, (err, stdout, stderr) => {
       if (err) {
-        reject(new Error(String(stderr || stdout || err.message || err).trim()));
+        const msg = String(stderr || stdout || err.message || err).trim();
+        const wrapped = new Error(msg || `${cmd} exited with error`);
+        wrapped.code = err.code;
+        reject(wrapped);
         return;
       }
       resolve({ stdout: String(stdout || ''), stderr: String(stderr || '') });
@@ -140,7 +173,11 @@ function sleep(ms) {
 }
 
 export function resolveEtdeckHome() {
-  return process.env.ETDECK_HOME || path.join(os.homedir(), '.etdeck');
+  const envHome = String(process.env.ETDECK_HOME || '').trim();
+  if (envHome) {
+    return path.resolve(expandHomeKeyPath(envHome));
+  }
+  return path.join(os.homedir(), '.etdeck');
 }
 
 export function resolveTargetUrl(overrideUrl) {
@@ -161,11 +198,14 @@ export function resolveBundledDir(rootDir = PLUGIN_ROOT, dataDir = resolveEtdeck
   if (process.env.ETDECK_BUNDLE_DIR && fs.existsSync(process.env.ETDECK_BUNDLE_DIR)) {
     return process.env.ETDECK_BUNDLE_DIR;
   }
+  const managed = managedBundledDir(dataDir);
+  if (listBundledTargets(managed).length > 0) {
+    return managed;
+  }
   const pluginBundled = path.join(rootDir, 'bin', 'bundled');
   if (listBundledTargets(pluginBundled).length > 0) {
     return pluginBundled;
   }
-  const managed = managedBundledDir(dataDir);
   if (fs.existsSync(managed)) {
     return managed;
   }
@@ -180,7 +220,7 @@ export function listBundledTargets(bundledDir) {
   if (!bundledDir || !fs.existsSync(bundledDir)) return targets;
   try {
     for (const entry of fs.readdirSync(bundledDir, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
+      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
       const parts = entry.name.split('-');
       if (parts.length !== 2) continue;
       const [goos, goarch] = parts;
@@ -197,21 +237,24 @@ export function listBundledTargets(bundledDir) {
 }
 
 export function resolveEtdeckBinary(rootDir = PLUGIN_ROOT, dataDir = resolveEtdeckHome()) {
-  if (process.env.ETDECK_BIN && fs.existsSync(process.env.ETDECK_BIN)) {
-    return process.env.ETDECK_BIN;
+  const envBin = String(process.env.ETDECK_BIN || '').trim();
+  if (envBin) {
+    try {
+      if (fs.statSync(envBin).isFile()) return envBin;
+    } catch {}
   }
   const ext = process.platform === 'win32' ? '.exe' : '';
   const goos = mapGoOS();
   const goarch = mapGoArch();
   const candidates = [
+    managedBinaryPath(dataDir),
     path.join(rootDir, 'bin', `etdeck${ext}`),
     path.join(rootDir, 'dist', `etdeck-${goos}-${goarch}${ext}`),
-    managedBinaryPath(dataDir),
     path.join(rootDir, `etdeck${ext}`),
   ];
   for (const cand of candidates) {
     try {
-      if (fs.existsSync(cand) && fs.statSync(cand).isFile()) return cand;
+      if (fs.statSync(cand).isFile()) return cand;
     } catch {}
   }
   return candidates[0];
@@ -221,15 +264,23 @@ export class EtdeckBridge {
   constructor(ctx, options = {}) {
     this.ctx = ctx;
     this.pluginRoot = options.pluginRoot || PLUGIN_ROOT;
-    this.dataDir = options.dataDir || resolveEtdeckHome();
+    this.dataDir = path.resolve(expandHomeKeyPath(options.dataDir || resolveEtdeckHome()));
     this.binaryOverride = options.binary || '';
     this.targetOverride = options.targetUrl || '';
+    this.apiTokenOverride = options.apiToken || '';
     this.releaseRepo = options.releaseRepo || process.env.ETDECK_RELEASE_REPO || DEFAULT_RELEASE_REPO;
     this.releaseApiBase = options.releaseApiBase || process.env.ETDECK_RELEASE_API_BASE || 'https://api.github.com';
     this.skipExecCheck = Boolean(options.skipExecCheck);
     this.skipEasyTierDownload = Boolean(options.skipEasyTierDownload);
     this.routeDisposers = [];
     this.disposed = false;
+    this._lifecycleLock = Promise.resolve();
+  }
+
+  _withLifecycleLock(fn) {
+    const run = this._lifecycleLock.then(fn, fn);
+    this._lifecycleLock = run.catch(() => {});
+    return run;
   }
 
   _target() {
@@ -237,11 +288,29 @@ export class EtdeckBridge {
   }
 
   _binary() {
-    return this.binaryOverride || resolveEtdeckBinary(this.pluginRoot, this.dataDir);
+    if (this.binaryOverride) {
+      try {
+        if (fs.statSync(this.binaryOverride).isFile()) return this.binaryOverride;
+      } catch {}
+    }
+    return resolveEtdeckBinary(this.pluginRoot, this.dataDir);
   }
 
   _bundledDir() {
     return resolveBundledDir(this.pluginRoot, this.dataDir);
+  }
+
+  _localApiToken() {
+    const explicit = String(this.apiTokenOverride || process.env.ETDECK_API_TOKEN || '').trim();
+    if (explicit) return explicit;
+    try {
+      const tokenPath = path.join(this.dataDir, 'api.token');
+      const st = fs.statSync(tokenPath);
+      if (st.isFile() && st.size <= 4096) {
+        return fs.readFileSync(tokenPath, 'utf8').trim();
+      }
+    } catch {}
+    return '';
   }
 
   _transport(t) {
@@ -255,57 +324,85 @@ export class EtdeckBridge {
   _probeHealth() {
     const t = this._target();
     return new Promise((resolve) => {
+      let settled = false;
+      const done = (val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(wallTimer);
+        resolve(val);
+      };
       const req = this._transport(t).request(
         {
           hostname: t.hostname,
           port: t.port,
           path: '/api/v1/health',
           method: 'GET',
+          headers: { host: formatHostPort(t.hostname, t.port) },
           timeout: 1800,
         },
         (res) => {
           const chunks = [];
-          res.on('data', (c) => chunks.push(c));
+          let total = 0;
+          res.on('data', (c) => {
+            total += c.length;
+            if (total > MAX_HEALTH_BODY_BYTES) {
+              res.destroy();
+              done(null);
+              return;
+            }
+            chunks.push(c);
+          });
           res.on('end', () => {
             try {
               const j = JSON.parse(Buffer.concat(chunks).toString('utf8'));
               if (res.statusCode === 200 && j && j.ok) {
-                resolve(j.data || j);
+                done(j.data || j);
                 return;
               }
             } catch {}
-            resolve(null);
+            done(null);
+          });
+          res.on('error', () => done(null));
+          res.on('close', () => {
+            if (!res.complete) done(null);
           });
         },
       );
-      req.on('error', () => resolve(null));
+      const wallTimer = setTimeout(() => {
+        req.destroy();
+        done(null);
+      }, 2200);
+      req.on('error', () => done(null));
       req.on('timeout', () => {
         req.destroy();
-        resolve(null);
+        done(null);
       });
       req.end();
     });
   }
 
   async _systemdStatus() {
-    if (process.platform !== 'linux') {
-      return { supported: false, installed: false, active: false, enabled: false, unitName: SYSTEMD_UNIT_NAME };
-    }
     const unitFile = this._unitPath();
+    if (process.platform !== 'linux') {
+      return { supported: false, installed: false, active: false, enabled: false, unitName: SYSTEMD_UNIT_NAME, unitPath: unitFile };
+    }
     const installed = fs.existsSync(unitFile);
     try {
-      const { stdout: act } = await runCmd('systemctl', ['--user', 'is-active', SYSTEMD_UNIT_NAME], 3000).catch(() => ({ stdout: 'inactive' }));
-      const { stdout: en } = await runCmd('systemctl', ['--user', 'is-enabled', SYSTEMD_UNIT_NAME], 3000).catch(() => ({ stdout: 'disabled' }));
-      return {
-        supported: true,
-        installed,
-        active: act.trim() === 'active',
-        enabled: en.trim() === 'enabled',
-        unitName: SYSTEMD_UNIT_NAME,
-      };
+      // Probe systemd user bus availability directly (do NOT swallow ENOENT / D-Bus failures).
+      await runCmd('systemctl', ['--user', 'show-environment'], 3000);
     } catch {
-      return { supported: false, installed, active: false, enabled: false, unitName: SYSTEMD_UNIT_NAME };
+      return { supported: false, installed, active: false, enabled: false, unitName: SYSTEMD_UNIT_NAME, unitPath: unitFile };
     }
+    const { stdout: act } = await runCmd('systemctl', ['--user', 'is-active', SYSTEMD_UNIT_NAME], 3000).catch(() => ({ stdout: 'inactive' }));
+    const { stdout: en } = await runCmd('systemctl', ['--user', 'is-enabled', SYSTEMD_UNIT_NAME], 3000).catch(() => ({ stdout: 'disabled' }));
+    return {
+      supported: true,
+      installed,
+      active: act.trim() === 'active',
+      enabled: en.trim() === 'enabled',
+      unitName: SYSTEMD_UNIT_NAME,
+      unitPath: unitFile,
+    };
   }
 
   _resolveWgqAuth() {
@@ -330,38 +427,59 @@ export class EtdeckBridge {
         accounts: [],
       };
     }
-    const st = auth.getStatus();
-    if (!st?.unlocked) {
+    try {
+      const st = auth.getStatus();
+      if (!st?.unlocked) {
+        return {
+          available: true,
+          state: st?.state || 'locked',
+          unlocked: false,
+          expiresAt: null,
+          sshHosts: [],
+          accounts: [],
+        };
+      }
       return {
         available: true,
-        state: st?.state || 'locked',
+        state: st.state,
+        unlocked: true,
+        expiresAt: st.expiresAt || null,
+        sshHosts: typeof auth.listSshHosts === 'function'
+          ? auth.listSshHosts({ consumer: AUTH_CONSUMER_ID })
+          : [],
+        accounts: typeof auth.listAccounts === 'function'
+          ? auth.listAccounts({
+              consumer: AUTH_CONSUMER_ID,
+              service: 'easytier',
+              requireFields: ['username', 'password'],
+            })
+          : [],
+      };
+    } catch {
+      return {
+        available: false,
+        state: 'error',
         unlocked: false,
         expiresAt: null,
         sshHosts: [],
         accounts: [],
       };
     }
-    return {
-      available: true,
-      state: st.state,
-      unlocked: true,
-      expiresAt: st.expiresAt || null,
-      sshHosts: typeof auth.listSshHosts === 'function'
-        ? auth.listSshHosts({ consumer: AUTH_CONSUMER_ID })
-        : [],
-      accounts: typeof auth.listAccounts === 'function'
-        ? auth.listAccounts({
-            consumer: AUTH_CONSUMER_ID,
-            service: 'easytier',
-            requireFields: ['username', 'password'],
-          })
-        : [],
-    };
   }
 
   async _injectAuthHubIntoBody(normalizedSubPath, body) {
     if (!body || typeof body !== 'object') return body;
+    const t = this._target();
+    const wantsInject = Boolean(body.sshProfileId || body.accountProfileId || body.adminAccountProfileId);
+    if (wantsInject && !isLoopbackHost(t.hostname) && t.protocol !== 'https:') {
+      throw Object.assign(new Error('安全策略限制：禁止向非本机明文 HTTP 上游传输凭据中心密钥'), {
+        statusCode: 400,
+        code: 'INSECURE_TARGET',
+      });
+    }
+
     const next = { ...body };
+    let injectedSshHost = '';
 
     // 1. Optional SSH credential injection (scan / deploy / uninstall / register-admin)
     const sshPurpose = AUTH_SSH_INJECT_ROUTES.get(normalizedSubPath);
@@ -382,24 +500,41 @@ export class EtdeckBridge {
       let effectiveKeyPem = resolved.privateKey ? String(resolved.privateKey) : '';
       if (!effectiveKeyPem && resolved.keyPath) {
         const expanded = expandHomeKeyPath(resolved.keyPath);
-        if (!fs.existsSync(expanded)) {
-          throw Object.assign(new Error(`凭据中心引用的私钥文件不存在: ${expanded}`), {
+        let st;
+        try {
+          st = fs.statSync(expanded);
+        } catch {
+          throw Object.assign(new Error('凭据中心引用的私钥文件不存在或不可读'), {
             statusCode: 400,
             code: 'AUTH_KEY_FILE_MISSING',
+          });
+        }
+        if (!st.isFile() || st.size > MAX_KEY_FILE_BYTES) {
+          throw Object.assign(new Error('凭据中心引用的私钥文件类型无效或超过大小上限'), {
+            statusCode: 400,
+            code: 'AUTH_KEY_FILE_INVALID',
           });
         }
         effectiveKeyPem = fs.readFileSync(expanded, 'utf8');
       }
 
+      // Clear all caller-supplied SSH auth/host-key fields before injecting vault values.
       delete next.sshProfileId;
-      next.host = String(resolved.host || '').trim();
+      delete next.sshPassword;
+      delete next.sshKey;
+      delete next.sshKeyPass;
+      delete next.sshInsecure;
+      delete next.useLocalAgent;
+
+      injectedSshHost = String(resolved.host || '').trim();
+      next.host = injectedSshHost;
       next.sshPort = Number(resolved.port) || 22;
       next.sshUser = String(resolved.user || 'root').trim() || 'root';
       if (resolved.password) next.sshPassword = String(resolved.password);
       if (effectiveKeyPem) next.sshKey = effectiveKeyPem;
       if (resolved.passphrase) next.sshKeyPass = String(resolved.passphrase);
       if (resolved.sudoPassword && !next.sudoPassword) next.sudoPassword = String(resolved.sudoPassword);
-      if (resolved.insecureIgnoreHostKey) next.sshInsecure = true;
+      next.sshInsecure = Boolean(resolved.insecureIgnoreHostKey);
     }
 
     // 2. Optional Account+Password credential injection for Hub Login
@@ -420,9 +555,17 @@ export class EtdeckBridge {
 
       delete next.accountProfileId;
       const parsedEp = parseAccountEndpoint(resolved.endpoint);
-      if (!String(next.endpoint || '').trim() && !String(next.host || '').trim()) {
-        if (parsedEp.endpoint) next.endpoint = parsedEp.endpoint;
-        if (parsedEp.host) next.host = parsedEp.host;
+      if (parsedEp.host) {
+        // When the vault account binds a specific endpoint, ALWAYS enforce it and reject conflicting targets.
+        const reqEp = parseAccountEndpoint(next.endpoint || next.host);
+        if (reqEp.host && reqEp.host.toLowerCase() !== parsedEp.host.toLowerCase()) {
+          throw Object.assign(new Error(`凭据绑定地址为 ${parsedEp.host}，拒绝将其凭据发送到 ${reqEp.host}`), {
+            statusCode: 403,
+            code: 'AUTH_ENDPOINT_MISMATCH',
+          });
+        }
+        next.endpoint = parsedEp.endpoint;
+        next.host = parsedEp.host;
         if (parsedEp.hubPort > 0) next.hubPort = parsedEp.hubPort;
       }
       if (!String(next.name || '').trim() && resolved.name) {
@@ -434,6 +577,12 @@ export class EtdeckBridge {
 
     // 3. Optional Account+Password injection for initial admin during SSH deploy
     if (normalizedSubPath === '/api/v1/deploy/server' && next.adminAccountProfileId) {
+      if (!injectedSshHost) {
+        throw Object.assign(new Error('安全策略限制：向 SSH 部署注入凭据中心管理员密码时必须同时使用凭据中心 SSH 主机'), {
+          statusCode: 403,
+          code: 'AUTH_SSH_PROFILE_REQUIRED',
+        });
+      }
       const auth = this._resolveWgqAuth();
       if (!auth || typeof auth.resolveAccount !== 'function') {
         throw Object.assign(new Error('未检测到凭据中心插件 (@wgq/dsh-auth)'), {
@@ -447,6 +596,13 @@ export class EtdeckBridge {
         purpose: 'ssh.deploy-init-admin',
         origin: 'ui',
       });
+      const parsedEp = parseAccountEndpoint(resolved.endpoint);
+      if (parsedEp.host && parsedEp.host.toLowerCase() !== injectedSshHost.toLowerCase()) {
+        throw Object.assign(new Error(`管理员凭据绑定主机 (${parsedEp.host}) 与目标 SSH 主机 (${injectedSshHost}) 不一致`), {
+          statusCode: 403,
+          code: 'AUTH_ENDPOINT_MISMATCH',
+        });
+      }
       delete next.adminAccountProfileId;
       next.adminUser = String(resolved.username || '').trim();
       next.adminPass = String(resolved.password || '');
@@ -454,6 +610,12 @@ export class EtdeckBridge {
 
     // 4. Optional Account+Password injection for SSH admin registration
     if (normalizedSubPath === '/api/v1/deploy/register-admin' && next.accountProfileId) {
+      if (!injectedSshHost) {
+        throw Object.assign(new Error('安全策略限制：向 SSH 注册注入凭据中心密码时必须同时使用凭据中心 SSH 主机'), {
+          statusCode: 403,
+          code: 'AUTH_SSH_PROFILE_REQUIRED',
+        });
+      }
       const auth = this._resolveWgqAuth();
       if (!auth || typeof auth.resolveAccount !== 'function') {
         throw Object.assign(new Error('未检测到凭据中心插件 (@wgq/dsh-auth)'), {
@@ -467,6 +629,13 @@ export class EtdeckBridge {
         purpose: 'ssh.register-admin-account',
         origin: 'ui',
       });
+      const parsedEp = parseAccountEndpoint(resolved.endpoint);
+      if (parsedEp.host && parsedEp.host.toLowerCase() !== injectedSshHost.toLowerCase()) {
+        throw Object.assign(new Error(`账号凭据绑定主机 (${parsedEp.host}) 与目标 SSH 主机 (${injectedSshHost}) 不一致`), {
+          statusCode: 403,
+          code: 'AUTH_ENDPOINT_MISMATCH',
+        });
+      }
       delete next.accountProfileId;
       next.username = String(resolved.username || '').trim();
       next.password = String(resolved.password || '');
@@ -479,28 +648,42 @@ export class EtdeckBridge {
     return new Promise((resolve, reject) => {
       const chunks = [];
       let total = 0;
+      let settled = false;
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      };
+      const succeed = (val) => {
+        if (settled) return;
+        settled = true;
+        resolve(val);
+      };
       req.on('data', (chunk) => {
+        if (settled) return;
         total += chunk.length;
         if (total > maxBytes) {
-          req.destroy();
-          reject(new Error('请求体过大'));
+          req.pause();
+          fail(Object.assign(new Error('请求体过大'), { statusCode: 413 }));
           return;
         }
         chunks.push(chunk);
       });
       req.on('end', () => {
+        if (settled) return;
         const text = Buffer.concat(chunks).toString('utf8').trim();
         if (!text) {
-          resolve({});
+          succeed({});
           return;
         }
         try {
-          resolve(JSON.parse(text));
+          succeed(JSON.parse(text));
         } catch {
-          reject(new Error('无效的 JSON 请求体'));
+          fail(Object.assign(new Error('无效的 JSON 请求体'), { statusCode: 400 }));
         }
       });
-      req.on('error', reject);
+      req.on('aborted', () => fail(Object.assign(new Error('请求被客户端中止'), { statusCode: 499 })));
+      req.on('error', (err) => fail(err));
     });
   }
 
@@ -550,32 +733,38 @@ export class EtdeckBridge {
   }
 
   async bootstrapService(options = {}) {
-    const t = this._target();
-    if (!isLoopbackHost(t.hostname)) {
-      throw new Error(`当前 ETDECK_URL (${t.origin}) 指向远端主机，无法在本机安装内核`);
-    }
-    const mode = ['auto', 'release', 'build'].includes(options.mode) ? options.mode : 'auto';
-    const bootstrap = await bootstrapKernel({
-      mode,
-      pluginRoot: this.pluginRoot,
-      dataDir: this.dataDir,
-      repo: this.releaseRepo,
-      apiBase: this.releaseApiBase,
-      version: String(options.version || '').trim(),
-      mirror: String(options.mirror || '').trim(),
-      skipExecCheck: this.skipExecCheck,
-      skipEasyTierDownload: this.skipEasyTierDownload,
+    return this._withLifecycleLock(async () => {
+      const t = this._target();
+      if (!isLoopbackHost(t.hostname)) {
+        throw new Error(`当前 ETDECK_URL (${t.origin}) 指向远端主机，无法在本机安装内核`);
+      }
+      const mode = ['auto', 'release', 'build'].includes(options.mode) ? options.mode : 'auto';
+      const bootstrap = await bootstrapKernel({
+        mode,
+        pluginRoot: this.pluginRoot,
+        dataDir: this.dataDir,
+        repo: this.releaseRepo,
+        apiBase: this.releaseApiBase,
+        version: String(options.version || '').trim(),
+        mirror: String(options.mirror || '').trim(),
+        skipExecCheck: this.skipExecCheck,
+        skipEasyTierDownload: this.skipEasyTierDownload,
+      });
+      if (options.installSystemd) {
+        await this._installSystemdServiceUnlocked({ autoBootstrap: false });
+      } else if (options.startAfter !== false) {
+        await this._startBackgroundServiceUnlocked({ autoBootstrap: false });
+      }
+      const meta = await this.getMeta();
+      return { ...meta, bootstrap };
     });
-    if (options.installSystemd) {
-      await this.installSystemdService({ autoBootstrap: false });
-    } else if (options.startAfter !== false) {
-      await this.startBackgroundService({ autoBootstrap: false });
-    }
-    const meta = await this.getMeta();
-    return { ...meta, bootstrap };
   }
 
   async startBackgroundService(options = {}) {
+    return this._withLifecycleLock(() => this._startBackgroundServiceUnlocked(options));
+  }
+
+  async _startBackgroundServiceUnlocked(options = {}) {
     const t = this._target();
     if (!isLoopbackHost(t.hostname)) {
       throw new Error(`当前 ETDECK_URL (${t.origin}) 指向远端主机，无法在本机启动后台服务`);
@@ -586,12 +775,15 @@ export class EtdeckBridge {
     if (sd.supported && sd.installed) {
       // Auto-repair legacy unit files that had quoted WorkingDirectory="..."
       try {
-        if (fs.existsSync(sd.unitPath) && /^WorkingDirectory="/m.test(fs.readFileSync(sd.unitPath, 'utf8'))) {
-          return this.installSystemdService(options);
+        if (sd.unitPath && fs.existsSync(sd.unitPath) && /^WorkingDirectory="/m.test(fs.readFileSync(sd.unitPath, 'utf8'))) {
+          return this._installSystemdServiceUnlocked(options);
         }
       } catch {}
       await runCmd('systemctl', ['--user', 'start', SYSTEMD_UNIT_NAME], 10000);
-      await this._waitReady(8000);
+      const ok = await this._waitReady(8000);
+      if (!ok) {
+        throw new Error(`systemd 已触发启动 ${SYSTEMD_UNIT_NAME}，但 ${t.origin} 未就绪`);
+      }
       return this.getMeta();
     }
 
@@ -626,6 +818,10 @@ export class EtdeckBridge {
         stdio: ['ignore', logFd, logFd],
         windowsHide: true,
       });
+      await new Promise((resolve, reject) => {
+        child.once('error', (err) => reject(new Error(`启动 etdeck 进程失败: ${err.message}`)));
+        child.once('spawn', () => resolve());
+      });
       child.unref();
     } finally {
       try { fs.closeSync(logFd); } catch {}
@@ -639,6 +835,10 @@ export class EtdeckBridge {
   }
 
   async installSystemdService(options = {}) {
+    return this._withLifecycleLock(() => this._installSystemdServiceUnlocked(options));
+  }
+
+  async _installSystemdServiceUnlocked(options = {}) {
     if (process.platform !== 'linux') {
       throw new Error('仅 Linux 支持 systemd --user 常驻服务；其他平台可直接点击「启动后台服务」');
     }
@@ -675,47 +875,74 @@ export class EtdeckBridge {
       bin,
       listenAddr: formatHostPort(t.hostname, t.port),
     });
-    fs.writeFileSync(unitFile, unit, { mode: 0o644 });
+    const tmpUnit = `${unitFile}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    try {
+      fs.writeFileSync(tmpUnit, unit, { mode: 0o644 });
+      fs.renameSync(tmpUnit, unitFile);
+    } catch (err) {
+      try { fs.unlinkSync(tmpUnit); } catch {}
+      throw err;
+    }
     await runCmd('systemctl', ['--user', 'daemon-reload'], 8000);
     await runCmd('systemctl', ['--user', 'enable', SYSTEMD_UNIT_NAME], 8000);
-    if (!(await this._probeHealth())) {
+    const sd = await this._systemdStatus();
+    if (sd.active) {
+      await runCmd('systemctl', ['--user', 'restart', SYSTEMD_UNIT_NAME], 10000);
+    } else if (!(await this._probeHealth())) {
       await runCmd('systemctl', ['--user', 'start', SYSTEMD_UNIT_NAME], 10000);
-      await this._waitReady(8000);
+    }
+    const ok = await this._waitReady(8000);
+    if (!ok) {
+      throw new Error(`systemd 服务 ${SYSTEMD_UNIT_NAME} 已安装，但 ${t.origin} 未就绪`);
     }
     const meta = await this.getMeta();
     return bootstrap ? { ...meta, bootstrap } : meta;
   }
 
   async systemdAction(action) {
-    if (process.platform !== 'linux') {
-      throw new Error('仅 Linux 支持 systemd --user 管理');
-    }
-    if (action === 'uninstall') {
-      await runCmd('systemctl', ['--user', 'disable', '--now', SYSTEMD_UNIT_NAME], 10000).catch(() => {});
-      try { fs.unlinkSync(this._unitPath()); } catch {}
-      await runCmd('systemctl', ['--user', 'daemon-reload'], 8000).catch(() => {});
+    return this._withLifecycleLock(async () => {
+      if (process.platform !== 'linux') {
+        throw new Error('仅 Linux 支持 systemd --user 管理');
+      }
+      if (action === 'uninstall') {
+        await runCmd('systemctl', ['--user', 'disable', '--now', SYSTEMD_UNIT_NAME], 10000).catch(() => {});
+        try { fs.unlinkSync(this._unitPath()); } catch {}
+        await runCmd('systemctl', ['--user', 'daemon-reload'], 8000).catch(() => {});
+        return this.getMeta();
+      }
+      if (action !== 'start' && action !== 'stop' && action !== 'restart') {
+        throw new Error(`不支持的服务动作: ${action}`);
+      }
+      await runCmd('systemctl', ['--user', action, SYSTEMD_UNIT_NAME], 10000);
+      if (action !== 'stop') {
+        const ok = await this._waitReady(8000);
+        if (!ok) {
+          throw new Error(`systemd ${action} ${SYSTEMD_UNIT_NAME} 完成，但服务未就绪`);
+        }
+      }
       return this.getMeta();
-    }
-    if (action !== 'start' && action !== 'stop' && action !== 'restart') {
-      throw new Error(`不支持的服务动作: ${action}`);
-    }
-    await runCmd('systemctl', ['--user', action, SYSTEMD_UNIT_NAME], 10000);
-    if (action !== 'stop') await this._waitReady(8000);
-    return this.getMeta();
+    });
   }
 
   _sendJson(res, status, payload) {
-    if (res.headersSent) return;
+    if (res.headersSent || res.writableEnded) return;
     res.writeHead(status, {
       'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
     });
     res.end(JSON.stringify(payload));
   }
 
   _proxyToUpstream(req, res, upstreamPathWithQuery, rewrittenBodyBuf = null) {
     const t = this._target();
-    // STRICT AUTH ISOLATION: Strip ALL DSH auth headers & cookies so DSH login is NEVER reused!
+    // STRICT AUTH ISOLATION: Strip ALL DSH auth headers, cookies, forwarding, and hop-by-hop headers!
+    const connectionTokens = new Set(
+      String(req.headers?.connection || '')
+        .split(',')
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean),
+    );
     const headers = {};
     for (const [k, v] of Object.entries(req.headers || {})) {
       const low = k.toLowerCase();
@@ -723,10 +950,13 @@ export class EtdeckBridge {
         low === 'host'
         || low === 'cookie'
         || low === 'authorization'
-        || low === 'x-dsh-user'
-        || low === 'x-dsh-token'
         || low === 'origin'
         || low === 'referer'
+        || low.startsWith('x-dsh-')
+        || low.startsWith('x-forwarded-')
+        || low.startsWith('sec-fetch-')
+        || HOP_BY_HOP_HEADERS.has(low)
+        || connectionTokens.has(low)
       ) {
         continue;
       }
@@ -736,11 +966,16 @@ export class EtdeckBridge {
       if (v !== undefined) headers[k] = v;
     }
     headers.host = formatHostPort(t.hostname, t.port);
+    const localToken = this._localApiToken();
+    if (localToken) {
+      headers['x-etdeck-token'] = localToken;
+    }
     if (rewrittenBodyBuf) {
       headers['content-type'] = 'application/json; charset=utf-8';
       headers['content-length'] = String(rewrittenBodyBuf.length);
     }
 
+    let activeUpRes = null;
     const upReq = this._transport(t).request(
       {
         hostname: t.hostname,
@@ -751,11 +986,41 @@ export class EtdeckBridge {
         timeout: 120000,
       },
       (upRes) => {
-        res.writeHead(upRes.statusCode || 502, upRes.headers);
+        activeUpRes = upRes;
+        // Strip Set-Cookie, CORS, and hop-by-hop headers from upstream responses to protect DSH origin.
+        const resConnTokens = new Set(
+          String(upRes.headers?.connection || '')
+            .split(',')
+            .map((s) => s.trim().toLowerCase())
+            .filter(Boolean),
+        );
+        const safeResHeaders = { 'x-content-type-options': 'nosniff' };
+        for (const [rk, rv] of Object.entries(upRes.headers || {})) {
+          const low = rk.toLowerCase();
+          if (
+            low === 'set-cookie'
+            || low.startsWith('access-control-')
+            || HOP_BY_HOP_HEADERS.has(low)
+            || resConnTokens.has(low)
+          ) {
+            continue;
+          }
+          if (rv !== undefined) safeResHeaders[rk] = rv;
+        }
+        upRes.on('error', () => {
+          if (!res.destroyed) res.destroy();
+        });
+        if (!res.headersSent) {
+          res.writeHead(upRes.statusCode || 502, safeResHeaders);
+        }
         upRes.pipe(res);
       },
     );
     upReq.on('error', (err) => {
+      if (res.headersSent) {
+        if (!res.destroyed) res.destroy();
+        return;
+      }
       this._sendJson(res, 503, {
         ok: false,
         error: `本机独立 etdeck 服务 (${t.origin}) 未运行或连接中断: ${err.message}`,
@@ -763,6 +1028,15 @@ export class EtdeckBridge {
     });
     upReq.on('timeout', () => {
       upReq.destroy(new Error('请求超时'));
+    });
+    req.on('error', () => {
+      upReq.destroy();
+    });
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        upReq.destroy();
+        if (activeUpRes) activeUpRes.destroy();
+      }
     });
     if (rewrittenBodyBuf) {
       upReq.end(rewrittenBodyBuf);
@@ -776,7 +1050,12 @@ export class EtdeckBridge {
     const qIdx = rawUrl.indexOf('?');
     const pathname = qIdx >= 0 ? rawUrl.slice(0, qIdx) : rawUrl;
     const search = qIdx >= 0 ? rawUrl.slice(qIdx) : '';
-    const subPath = pathname.startsWith(API_PREFIX) ? pathname.slice(API_PREFIX.length) || '/' : pathname;
+
+    if (pathname !== API_PREFIX && !pathname.startsWith(`${API_PREFIX}/`)) {
+      this._sendJson(res, 404, { ok: false, error: 'not found' });
+      return;
+    }
+    const subPath = pathname.slice(API_PREFIX.length) || '/';
 
     try {
       if (subPath === '/meta' && req.method === 'GET') {
@@ -811,11 +1090,22 @@ export class EtdeckBridge {
         return;
       }
 
-      if (/[\r\n\0\\]/.test(subPath) || /%2e|%2f/i.test(subPath) || subPath.includes('..')) {
+      if (
+        /[\r\n\0\\]/.test(subPath)
+        || /[\r\n\0]/.test(search)
+        || /%2e|%2f|%5c|%00|%0d|%0a/i.test(subPath)
+        || /%00|%0d|%0a/i.test(search)
+        || subPath.includes('..')
+      ) {
         this._sendJson(res, 400, { ok: false, error: 'invalid request path' });
         return;
       }
       const normalizedSubPath = path.posix.normalize(subPath);
+      // Strictly limit proxying to /api/v1/* — NEVER serve upstream standalone HTML/JS UI on DSH origin!
+      if (normalizedSubPath !== '/api/v1' && !normalizedSubPath.startsWith('/api/v1/')) {
+        this._sendJson(res, 404, { ok: false, error: '仅允许代理 /api/v1/* 接口' });
+        return;
+      }
 
       let rewrittenBodyBuf = null;
       const canInjectRoute = req.method === 'POST'
@@ -825,7 +1115,8 @@ export class EtdeckBridge {
         try {
           parsedBody = await this._readJsonBody(req, 512 * 1024);
         } catch (err) {
-          this._sendJson(res, 400, { ok: false, error: err?.message || '无效的 JSON 请求体' });
+          const code = err && typeof err.statusCode === 'number' ? err.statusCode : 400;
+          this._sendJson(res, code, { ok: false, error: err?.message || '无效的 JSON 请求体' });
           return;
         }
         try {
@@ -844,12 +1135,14 @@ export class EtdeckBridge {
 
       this._proxyToUpstream(req, res, normalizedSubPath + search, rewrittenBodyBuf);
     } catch (err) {
-      this._sendJson(res, 400, { ok: false, error: err?.message || String(err) });
+      const code = err && typeof err.statusCode === 'number' ? err.statusCode : 400;
+      this._sendJson(res, code, { ok: false, error: err?.message || String(err) });
     }
   }
 
   start() {
     const registerOn = (targetCtx) => {
+      if (this.disposed) return;
       const webServer = typeof targetCtx.get === 'function' ? targetCtx.get('webServer') : targetCtx.webServer;
       if (!webServer || typeof webServer.register !== 'function') return;
       const dispose = webServer.register({
@@ -859,7 +1152,16 @@ export class EtdeckBridge {
         handler: (req, res) => this.handleHttp(req, res),
       });
       if (typeof dispose === 'function') {
+        if (this.disposed) {
+          try { dispose(); } catch {}
+          return;
+        }
         this.routeDisposers.push(dispose);
+        if (targetCtx !== this.ctx && typeof targetCtx.effect === 'function') {
+          targetCtx.effect(() => () => {
+            try { dispose(); } catch {}
+          });
+        }
       }
     };
     if (typeof this.ctx?.inject === 'function') {

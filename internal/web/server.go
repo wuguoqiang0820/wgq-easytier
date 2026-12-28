@@ -4,10 +4,15 @@
 package web
 
 import (
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -19,18 +24,116 @@ import (
 	"wgq-easytier/internal/store"
 )
 
+const csrfCookieName = "etdeck_csrf"
+
 type Server struct {
-	app *app.App
-	mux *http.ServeMux
+	app         *app.App
+	mux         *http.ServeMux
+	allowRemote bool
+	csrfToken   string
 }
 
 func NewServer(a *app.App) *Server {
-	s := &Server{app: a, mux: http.NewServeMux()}
+	return NewServerWithOptions(a, false)
+}
+
+func NewServerWithOptions(a *app.App, allowRemote bool) *Server {
+	buf := make([]byte, 24)
+	_, _ = rand.Read(buf)
+	s := &Server{
+		app:         a,
+		mux:         http.NewServeMux(),
+		allowRemote: allowRemote,
+		csrfToken:   base64.RawURLEncoding.EncodeToString(buf),
+	}
 	s.routes()
 	return s
 }
 
+func (s *Server) CSRFToken() string { return s.csrfToken }
+
+func isLoopbackHost(hostHeader string) bool {
+	h := strings.TrimSpace(hostHeader)
+	if h == "" {
+		return false
+	}
+	if host, _, err := net.SplitHostPort(h); err == nil {
+		h = host
+	}
+	h = strings.Trim(strings.ToLower(h), "[]")
+	if h == "localhost" || h == "127.0.0.1" || h == "::1" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
+}
+
+func (s *Server) validLocalAuth(r *http.Request) bool {
+	expectedAPI := s.app.Store.LocalAPIToken()
+	if expectedAPI != "" {
+		cand := strings.TrimSpace(r.Header.Get("X-Etdeck-Token"))
+		if cand == "" {
+			auth := strings.TrimSpace(r.Header.Get("Authorization"))
+			if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
+				cand = strings.TrimSpace(auth[7:])
+			}
+		}
+		if cand != "" && subtle.ConstantTimeCompare([]byte(cand), []byte(expectedAPI)) == 1 {
+			return true
+		}
+	}
+	// Standalone browser UI double-submit SameSite=Strict CSRF cookie + header
+	if c, err := r.Cookie(csrfCookieName); err == nil && c.Value != "" {
+		hdr := strings.TrimSpace(r.Header.Get("X-Etdeck-CSRF"))
+		if hdr != "" &&
+			subtle.ConstantTimeCompare([]byte(c.Value), []byte(s.csrfToken)) == 1 &&
+			subtle.ConstantTimeCompare([]byte(hdr), []byte(s.csrfToken)) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// 1. Block DNS rebinding unless explicitly bound with --allow-remote
+	if !s.allowRemote && !isLoopbackHost(r.Host) {
+		writeErr(w, http.StatusForbidden, "禁止非本机 Host 访问（防 DNS 重绑定）")
+		return
+	}
+
+	isAPI := strings.HasPrefix(r.URL.Path, "/api/")
+	if isAPI {
+		// 2. Block cross-site requests via Sec-Fetch-Site and Origin validation
+		sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
+		if sfs == "cross-site" || (r.Method != http.MethodGet && r.Method != http.MethodHead && sfs != "" && sfs != "same-origin" && sfs != "none") {
+			writeErr(w, http.StatusForbidden, "拒绝跨站请求")
+			return
+		}
+		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+			u, err := url.Parse(origin)
+			if err != nil || !strings.EqualFold(u.Host, r.Host) {
+				writeErr(w, http.StatusForbidden, "拒绝跨源 Origin 请求")
+				return
+			}
+		}
+		// 3. Authenticate all /api/v1/* endpoints except unauthenticated liveness check /api/v1/health
+		if !(r.Method == http.MethodGet && r.URL.Path == "/api/v1/health") {
+			if !s.validLocalAuth(r) {
+				writeErr(w, http.StatusUnauthorized, "缺少有效的本地控制台认证令牌（请刷新页面或通过 X-Etdeck-Token 鉴权）")
+				return
+			}
+		}
+	} else if r.Method == http.MethodGet && (r.URL.Path == "/" || r.URL.Path == "/index.html") {
+		http.SetCookie(w, &http.Cookie{
+			Name:     csrfCookieName,
+			Value:    s.csrfToken,
+			Path:     "/",
+			SameSite: http.SameSiteStrictMode,
+		})
+	}
+
 	s.mux.ServeHTTP(w, r)
 }
 
@@ -103,13 +206,22 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		EasyTierVersion *string `json:"easyTierVersion,omitempty"`
 		MirrorURL       *string `json:"mirrorUrl,omitempty"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
-		writeErr(w, 400, "请求格式错误")
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeDecodeErr(w, err)
 		return
 	}
+	var cleanVer *string
+	if req.EasyTierVersion != nil {
+		v, err := easytier.ValidateVersion(*req.EasyTierVersion)
+		if err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		cleanVer = &v
+	}
 	if err := s.app.Store.UpdateSettings(func(st *store.Settings) {
-		if req.EasyTierVersion != nil {
-			st.EasyTierVersion = strings.TrimSpace(*req.EasyTierVersion)
+		if cleanVer != nil {
+			st.EasyTierVersion = *cleanVer
 		}
 		if req.MirrorURL != nil {
 			st.MirrorURL = strings.TrimSpace(*req.MirrorURL)
@@ -127,8 +239,8 @@ func (s *Server) handleKeyInfo(w http.ResponseWriter, r *http.Request) {
 		PrivateKey string `json:"privateKey"`
 		Passphrase string `json:"passphrase"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
-		writeErr(w, 400, "请求格式错误")
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeDecodeErr(w, err)
 		return
 	}
 	info, err := s.app.InspectSSHKey(req.PrivateKey, req.Passphrase)
@@ -147,8 +259,8 @@ func (s *Server) handleScan(w http.ResponseWriter, r *http.Request) {
 		RelayPort  int    `json:"relayPort,omitempty"`
 		WSPort     int    `json:"wsPort,omitempty"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
-		writeErr(w, 400, "请求格式错误")
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeDecodeErr(w, err)
 		return
 	}
 	res, err := deploy.ScanRemote(r.Context(), s.app.Store, req.SSHParams, req.InstallDir, req.HubPort, req.RelayPort, req.WSPort)
@@ -161,8 +273,8 @@ func (s *Server) handleScan(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeploy(w http.ResponseWriter, r *http.Request) {
 	var req deploy.DeployRequest
-	if err := decodeJSON(r, &req); err != nil {
-		writeErr(w, 400, "请求格式错误")
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeDecodeErr(w, err)
 		return
 	}
 	res, pub, err := s.app.DeployRemote(r.Context(), req)
@@ -178,8 +290,8 @@ func (s *Server) handleRegisterAdmin(w http.ResponseWriter, r *http.Request) {
 		deploy.SSHRegisterRequest
 		AutoLogin *bool `json:"autoLogin,omitempty"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
-		writeErr(w, 400, "请求格式错误")
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeDecodeErr(w, err)
 		return
 	}
 	autoLogin := true
@@ -196,8 +308,8 @@ func (s *Server) handleRegisterAdmin(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleUninstall(w http.ResponseWriter, r *http.Request) {
 	var req deploy.UninstallRequest
-	if err := decodeJSON(r, &req); err != nil {
-		writeErr(w, 400, "请求格式错误")
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeDecodeErr(w, err)
 		return
 	}
 	msg, err := s.app.UninstallRemote(r.Context(), req)
@@ -219,8 +331,8 @@ func (s *Server) handleListServers(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleServerLogin(w http.ResponseWriter, r *http.Request) {
 	var req app.LoginRequest
-	if err := decodeJSON(r, &req); err != nil {
-		writeErr(w, 400, "请求格式错误")
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeDecodeErr(w, err)
 		return
 	}
 	pub, prof, err := s.app.LoginServer(r.Context(), req)
@@ -255,8 +367,8 @@ func (s *Server) handleServerChangePass(w http.ResponseWriter, r *http.Request) 
 		OldPassword string `json:"oldPassword"`
 		NewPassword string `json:"newPassword"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
-		writeErr(w, 400, "请求格式错误")
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeDecodeErr(w, err)
 		return
 	}
 	_, hc, err := s.app.HubClient(id)
@@ -291,8 +403,8 @@ func (s *Server) handleMeshLeave(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleMeshPrefs(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var req app.LocalMeshPrefs
-	if err := decodeJSON(r, &req); err != nil {
-		writeErr(w, 400, "请求格式错误")
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeDecodeErr(w, err)
 		return
 	}
 	pub, err := s.app.UpdateLocalMeshPrefs(id, req)
@@ -301,13 +413,13 @@ func (s *Server) handleMeshPrefs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	reloaded := false
-	runner := s.app.Manager.Status(id)
+	runner := s.app.Manager.Status(pub.ID)
 	if runner.Running {
-		if nextSt, _, jErr := s.app.JoinMesh(r.Context(), id); jErr == nil {
+		if nextSt, _, jErr := s.app.JoinMesh(r.Context(), pub.ID); jErr == nil {
 			runner = nextSt
 			reloaded = true
 		} else {
-			writeOK(w, map[string]any{"server": pub, "runner": runner, "reloaded": false, "reloadError": jErr.Error()})
+			writeOK(w, map[string]any{"server": pub, "runner": s.app.Manager.Status(pub.ID), "reloaded": false, "reloadError": jErr.Error()})
 			return
 		}
 	}
@@ -380,8 +492,8 @@ func (s *Server) handleMeshUpdateLease(w http.ResponseWriter, r *http.Request) {
 		IPv4 string `json:"ipv4,omitempty"`
 		Host *int   `json:"host,omitempty"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
-		writeErr(w, 400, "请求格式错误")
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeDecodeErr(w, err)
 		return
 	}
 	lease, reloaded, err := s.app.UpdateLease(r.Context(), id, deviceID, req.IPv4, req.Host)
@@ -435,8 +547,8 @@ func (s *Server) handleAdminPutMeshConfig(w http.ResponseWriter, r *http.Request
 		return
 	}
 	var payload map[string]any
-	if err := decodeJSON(r, &payload); err != nil {
-		writeErr(w, 400, "请求格式错误")
+	if err := decodeJSON(w, r, &payload); err != nil {
+		writeDecodeErr(w, err)
 		return
 	}
 	data, err := hc.AdminUpdateMeshConfig(r.Context(), payload)
@@ -485,8 +597,8 @@ func (s *Server) handleAdminPutRawConfig(w http.ResponseWriter, r *http.Request)
 		Content string `json:"content"`
 		Restart *bool  `json:"restart,omitempty"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
-		writeErr(w, 400, "请求格式错误")
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeDecodeErr(w, err)
 		return
 	}
 	restart := true
@@ -502,12 +614,19 @@ func (s *Server) handleAdminPutRawConfig(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleAdminServiceAction(w http.ResponseWriter, r *http.Request) {
+	act := strings.TrimSpace(r.PathValue("action"))
+	switch act {
+	case "start", "stop", "restart":
+	default:
+		writeErr(w, 400, "不支持的服务操作: "+act)
+		return
+	}
 	_, hc, err := s.app.HubClient(r.PathValue("id"))
 	if err != nil {
 		writeErr(w, 401, err.Error())
 		return
 	}
-	data, err := hc.AdminServiceAction(r.Context(), r.PathValue("action"))
+	data, err := hc.AdminServiceAction(r.Context(), act)
 	if err != nil {
 		writeHubErr(w, err)
 		return
@@ -551,8 +670,8 @@ func (s *Server) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var payload map[string]any
-	if err := decodeJSON(r, &payload); err != nil {
-		writeErr(w, 400, "请求格式错误")
+	if err := decodeJSON(w, r, &payload); err != nil {
+		writeDecodeErr(w, err)
 		return
 	}
 	u, err := hc.AdminCreateUser(r.Context(), payload)
@@ -570,8 +689,8 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var payload map[string]any
-	if err := decodeJSON(r, &payload); err != nil {
-		writeErr(w, 400, "请求格式错误")
+	if err := decodeJSON(w, r, &payload); err != nil {
+		writeDecodeErr(w, err)
 		return
 	}
 	data, err := hc.AdminUpdateUser(r.Context(), r.PathValue("uid"), payload)
@@ -597,9 +716,26 @@ func (s *Server) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request) {
 	writeOK(w, data)
 }
 
-func decodeJSON(r *http.Request, dst any) error {
+var errUnsupportedMediaType = errors.New("Content-Type 必须为 application/json")
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if ct != "" && !strings.HasPrefix(ct, "application/json") {
+		return errUnsupportedMediaType
+	}
+	if ct == "" {
+		return errUnsupportedMediaType
+	}
 	defer r.Body.Close()
-	return json.NewDecoder(http.MaxBytesReader(nil, r.Body, 4<<20)).Decode(dst)
+	return json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(dst)
+}
+
+func writeDecodeErr(w http.ResponseWriter, err error) {
+	if errors.Is(err, errUnsupportedMediaType) {
+		writeErr(w, http.StatusUnsupportedMediaType, err.Error())
+		return
+	}
+	writeErr(w, http.StatusBadRequest, "请求格式错误")
 }
 
 func writeOK(w http.ResponseWriter, data any) {

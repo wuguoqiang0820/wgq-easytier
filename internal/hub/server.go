@@ -75,6 +75,7 @@ type AdminMeshConfig struct {
 
 type Server struct {
 	cfgMu      sync.RWMutex
+	cfgWriteMu sync.Mutex
 	cfg        Config
 	configPath string
 
@@ -190,20 +191,16 @@ func (s *Server) withAuth(requireAdmin bool, next func(http.ResponseWriter, *htt
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	initDone, _ := s.store.Initialized()
-	cfg := s.configSnapshot()
 	writeOK(w, HealthInfo{
-		OK:              true,
-		Service:         "wgq-easytier-hub",
-		Version:         HubVersion,
-		Initialized:     initDone,
-		PublicHost:      cfg.PublicHost,
-		NetworkName:     cfg.NetworkName,
-		EasyTierVersion: cfg.EasyTierVersion,
+		OK:          true,
+		Service:     "wgq-easytier-hub",
+		Version:     HubVersion,
+		Initialized: initDone,
 	})
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
-	ip := clientIP(r)
+	ip := normalizeRateKey(clientIP(r))
 	if !s.limiter.allow(ip) {
 		writeErr(w, http.StatusTooManyRequests, "登录尝试过于频繁，请稍后再试")
 		return
@@ -212,7 +209,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Username string `json:"username"`
 		Password string `json:"password"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
@@ -249,7 +246,7 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request, ac
 		OldPassword string `json:"oldPassword"`
 		NewPassword string `json:"newPassword"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
@@ -271,7 +268,11 @@ func (s *Server) handleMeshProfile(w http.ResponseWriter, r *http.Request, ac au
 		cfg := s.configSnapshot()
 		lease, err := s.store.EnsureLease(ac.user, deviceID, hostname, cfg.NetworkCIDR, cfg.ServerIPv4)
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+			status := http.StatusBadRequest
+			if errors.Is(err, ErrLeaseQuota) {
+				status = http.StatusTooManyRequests
+			}
+			writeErr(w, status, err.Error())
 			return
 		}
 		prof.AssignedIPv4 = lease.IPv4
@@ -324,7 +325,7 @@ func (s *Server) handleUpdateLease(w http.ResponseWriter, r *http.Request, ac au
 		IPv4 string `json:"ipv4,omitempty"`
 		Host *int   `json:"host,omitempty"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
@@ -345,7 +346,7 @@ func (s *Server) handleUpdateLease(w http.ResponseWriter, r *http.Request, ac au
 			status = http.StatusForbidden
 		} else if errors.Is(err, ErrLeaseNotFound) {
 			status = http.StatusNotFound
-		} else if errors.Is(err, ErrIPConflict) {
+		} else if errors.Is(err, ErrIPConflict) || errors.Is(err, ErrLeaseAmbiguous) {
 			status = http.StatusConflict
 		}
 		writeErr(w, status, err.Error())
@@ -362,6 +363,8 @@ func (s *Server) handleDeleteLease(w http.ResponseWriter, r *http.Request, ac au
 			status = http.StatusForbidden
 		} else if errors.Is(err, ErrLeaseNotFound) {
 			status = http.StatusNotFound
+		} else if errors.Is(err, ErrLeaseAmbiguous) {
+			status = http.StatusConflict
 		}
 		writeErr(w, status, err.Error())
 		return
@@ -444,13 +447,13 @@ func (s *Server) handleAdminPutMeshConfig(w http.ResponseWriter, r *http.Request
 		ServerProxyCIDRs       []string `json:"serverProxyCidrs,omitempty"`
 		Restart                *bool    `json:"restart,omitempty"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
 
 	if req.NetworkCIDR != nil && strings.TrimSpace(*req.NetworkCIDR) != "" {
-		if err := easytier.ValidateCIDR(*req.NetworkCIDR); err != nil {
+		if _, _, _, _, err := parseSubnetBounds(*req.NetworkCIDR); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -469,9 +472,17 @@ func (s *Server) handleAdminPutMeshConfig(w http.ResponseWriter, r *http.Request
 			}
 		}
 	}
+	if req.Listeners != nil && len(cleanSlice(req.Listeners)) == 0 {
+		writeErr(w, http.StatusBadRequest, "监听地址列表不能为空")
+		return
+	}
 
-	s.cfgMu.Lock()
-	next := s.cfg
+	s.cfgWriteMu.Lock()
+	defer s.cfgWriteMu.Unlock()
+
+	prevCfg := s.configSnapshot()
+	prevTOML, _ := s.ops.ReadConfig()
+	next := prevCfg
 	if req.PublicHost != nil && strings.TrimSpace(*req.PublicHost) != "" {
 		next.PublicHost = strings.TrimSpace(*req.PublicHost)
 	}
@@ -488,7 +499,7 @@ func (s *Server) handleAdminPutMeshConfig(w http.ResponseWriter, r *http.Request
 	if req.ServerIPv4 != nil && strings.TrimSpace(*req.ServerIPv4) != "" {
 		next.ServerIPv4 = strings.TrimSpace(*req.ServerIPv4)
 	}
-	if req.Listeners != nil && len(req.Listeners) > 0 {
+	if req.Listeners != nil {
 		next.Listeners = cleanSlice(req.Listeners)
 	}
 	if req.MappedListeners != nil {
@@ -518,21 +529,30 @@ func (s *Server) handleAdminPutMeshConfig(w http.ResponseWriter, r *http.Request
 	if req.ServerProxyCIDRs != nil {
 		next.ServerProxyCIDRs = cleanSlice(req.ServerProxyCIDRs)
 	}
-	next.ConfigRevision++
-	s.cfg = next
-	cfgPath := s.configPath
-	s.cfgMu.Unlock()
-
-	if cfgPath != "" {
-		if err := SaveConfig(cfgPath, &next); err != nil {
-			writeErr(w, http.StatusInternalServerError, "保存 Hub 配置失败: "+err.Error())
-			return
-		}
+	// Validate ServerIPv4 against effective NetworkCIDR (must be inside subnet and not network/broadcast).
+	if ipNet, _, netStart, netEnd, subErr := parseSubnetBounds(next.NetworkCIDR); subErr != nil {
+		writeErr(w, http.StatusBadRequest, subErr.Error())
+		return
+	} else if srvU32, ok := ipv4ToUint32(next.ServerIPv4); !ok || !ipNet.Contains(net.IPv4(byte(srvU32>>24), byte(srvU32>>16), byte(srvU32>>8), byte(srvU32))) || srvU32 == netStart || srvU32 == netEnd {
+		writeErr(w, http.StatusBadRequest, "服务端虚拟 IP 必须位于当前共享内网网段内且不能为网络/广播地址")
+		return
 	}
+
+	next.ConfigRevision++
+	cfgPath := s.configPath
 	tomlContent := easytier.RenderServerTOML(next.ToEasyTierServerConfig())
 	if err := s.ops.WriteConfig(tomlContent); err != nil {
 		writeErr(w, http.StatusInternalServerError, "写入 EasyTier 配置失败: "+err.Error())
 		return
+	}
+	if cfgPath != "" {
+		if err := SaveConfig(cfgPath, &next); err != nil {
+			if prevTOML != "" {
+				_ = s.ops.WriteConfig(prevTOML)
+			}
+			writeErr(w, http.StatusInternalServerError, "保存 Hub 配置失败: "+err.Error())
+			return
+		}
 	}
 
 	restart := true
@@ -544,12 +564,22 @@ func (s *Server) handleAdminPutMeshConfig(w http.ResponseWriter, r *http.Request
 		var err error
 		svcState, err = s.ops.ServiceAction(r.Context(), "restart")
 		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "配置已保存，但重启 easytier-server 失败: "+err.Error())
+			if prevTOML != "" {
+				_ = s.ops.WriteConfig(prevTOML)
+			}
+			if cfgPath != "" {
+				_ = SaveConfig(cfgPath, &prevCfg)
+			}
+			writeErr(w, http.StatusInternalServerError, "重启 easytier-server 失败，已回滚配置: "+err.Error())
 			return
 		}
 	} else {
 		svcState, _ = s.ops.ServiceStatus(r.Context())
 	}
+
+	s.cfgMu.Lock()
+	s.cfg = next
+	s.cfgMu.Unlock()
 
 	writeOK(w, map[string]any{
 		"saved":          true,
@@ -561,25 +591,42 @@ func (s *Server) handleAdminPutMeshConfig(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) rotateMeshSecret(ctx context.Context) (int64, string, error) {
-	s.cfgMu.Lock()
-	next := s.cfg
+	s.cfgWriteMu.Lock()
+	defer s.cfgWriteMu.Unlock()
+
+	prevCfg := s.configSnapshot()
+	prevTOML, _ := s.ops.ReadConfig()
+	next := prevCfg
 	next.NetworkSecret = randomSecret(24)
 	next.ConfigRevision++
-	s.cfg = next
 	cfgPath := s.configPath
-	s.cfgMu.Unlock()
 
-	if cfgPath != "" {
-		if err := SaveConfig(cfgPath, &next); err != nil {
-			return 0, "", err
-		}
-	}
 	tomlContent := easytier.RenderServerTOML(next.ToEasyTierServerConfig())
 	if err := s.ops.WriteConfig(tomlContent); err != nil {
 		return 0, "", err
 	}
+	if cfgPath != "" {
+		if err := SaveConfig(cfgPath, &next); err != nil {
+			if prevTOML != "" {
+				_ = s.ops.WriteConfig(prevTOML)
+			}
+			return 0, "", err
+		}
+	}
 	svcState, err := s.ops.ServiceAction(ctx, "restart")
-	return next.ConfigRevision, svcState, err
+	if err != nil {
+		if prevTOML != "" {
+			_ = s.ops.WriteConfig(prevTOML)
+		}
+		if cfgPath != "" {
+			_ = SaveConfig(cfgPath, &prevCfg)
+		}
+		return 0, "", err
+	}
+	s.cfgMu.Lock()
+	s.cfg = next
+	s.cfgMu.Unlock()
+	return next.ConfigRevision, svcState, nil
 }
 
 func (s *Server) handleAdminRotateSecret(w http.ResponseWriter, r *http.Request, ac authCtx) {
@@ -612,10 +659,14 @@ func (s *Server) handleAdminPutRawConfig(w http.ResponseWriter, r *http.Request,
 		Content string `json:"content"`
 		Restart *bool  `json:"restart,omitempty"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
+	s.cfgWriteMu.Lock()
+	defer s.cfgWriteMu.Unlock()
+
+	prevTOML, _ := s.ops.ReadConfig()
 	if err := s.ops.WriteConfig(req.Content); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -629,7 +680,10 @@ func (s *Server) handleAdminPutRawConfig(w http.ResponseWriter, r *http.Request,
 		var err error
 		svcState, err = s.ops.ServiceAction(r.Context(), "restart")
 		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
+			if prevTOML != "" {
+				_ = s.ops.WriteConfig(prevTOML)
+			}
+			writeErr(w, http.StatusInternalServerError, "重启失败，已回滚配置: "+err.Error())
 			return
 		}
 	}
@@ -679,7 +733,7 @@ func (s *Server) handleAdminCreateUser(w http.ResponseWriter, r *http.Request, a
 		AllowedProxyCIDRs []string `json:"allowedProxyCidrs,omitempty"`
 		Note              string   `json:"note,omitempty"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
@@ -703,7 +757,7 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request, a
 		UserUpdate
 		RotateSecretOnDisable *bool `json:"rotateSecretOnDisable,omitempty"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
@@ -719,13 +773,20 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request, a
 		return
 	}
 	rotated := false
+	var rotateErr string
 	shouldRotate := becameDisabled && (req.RotateSecretOnDisable == nil || *req.RotateSecretOnDisable)
 	if shouldRotate {
 		if _, _, rotErr := s.rotateMeshSecret(r.Context()); rotErr == nil {
 			rotated = true
+		} else {
+			rotateErr = rotErr.Error()
 		}
 	}
-	writeOK(w, map[string]any{"user": u, "secretRotated": rotated})
+	out := map[string]any{"user": u, "secretRotated": rotated}
+	if rotateErr != "" {
+		out["rotateError"] = rotateErr
+	}
+	writeOK(w, out)
 }
 
 func (s *Server) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request, ac authCtx) {
@@ -739,12 +800,19 @@ func (s *Server) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request, a
 		return
 	}
 	rotated := false
+	var rotateErr string
 	if r.URL.Query().Get("rotate") != "false" {
 		if _, _, rotErr := s.rotateMeshSecret(r.Context()); rotErr == nil {
 			rotated = true
+		} else {
+			rotateErr = rotErr.Error()
 		}
 	}
-	writeOK(w, map[string]any{"deleted": true, "secretRotated": rotated})
+	out := map[string]any{"deleted": true, "secretRotated": rotated}
+	if rotateErr != "" {
+		out["rotateError"] = rotateErr
+	}
+	writeOK(w, out)
 }
 
 func bearerToken(r *http.Request) string {
@@ -763,9 +831,22 @@ func clientIP(r *http.Request) string {
 	return host
 }
 
-func decodeJSON(r *http.Request, dst any) error {
+func normalizeRateKey(rawIP string) string {
+	ip := net.ParseIP(strings.TrimSpace(rawIP))
+	if ip == nil {
+		return rawIP
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		return ip4.String()
+	}
+	// Group IPv6 clients by /64 prefix to prevent trivial per-address rate-limit bypass.
+	mask := net.CIDRMask(64, 128)
+	return ip.Mask(mask).String() + "/64"
+}
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 	defer r.Body.Close()
-	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 2<<20))
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20))
 	return dec.Decode(dst)
 }
 
@@ -790,15 +871,34 @@ func cleanSlice(in []string) []string {
 	return out
 }
 
+const rateLimiterMaxKeys = 10000
+
 type rateLimiter struct {
-	mu     sync.Mutex
-	max    int
-	window time.Duration
-	hits   map[string][]time.Time
+	mu        sync.Mutex
+	max       int
+	window    time.Duration
+	hits      map[string][]time.Time
+	lastSweep time.Time
 }
 
 func newRateLimiter(max int, window time.Duration) *rateLimiter {
-	return &rateLimiter{max: max, window: window, hits: make(map[string][]time.Time)}
+	return &rateLimiter{max: max, window: window, hits: make(map[string][]time.Time), lastSweep: time.Now()}
+}
+
+func (l *rateLimiter) sweepLocked(cutoff time.Time) {
+	for k, prev := range l.hits {
+		kept := prev[:0]
+		for _, t := range prev {
+			if t.After(cutoff) {
+				kept = append(kept, t)
+			}
+		}
+		if len(kept) == 0 {
+			delete(l.hits, k)
+		} else {
+			l.hits[k] = kept
+		}
+	}
 }
 
 func (l *rateLimiter) allow(key string) bool {
@@ -806,6 +906,10 @@ func (l *rateLimiter) allow(key string) bool {
 	cutoff := now.Add(-l.window)
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if now.Sub(l.lastSweep) >= l.window || len(l.hits) >= rateLimiterMaxKeys {
+		l.sweepLocked(cutoff)
+		l.lastSweep = now
+	}
 	prev := l.hits[key]
 	kept := prev[:0]
 	for _, t := range prev {
@@ -816,6 +920,13 @@ func (l *rateLimiter) allow(key string) bool {
 	if len(kept) >= l.max {
 		l.hits[key] = kept
 		return false
+	}
+	// If still at cardinality cap after sweeping expired keys, evict an arbitrary stale entry.
+	if _, exists := l.hits[key]; !exists && len(l.hits) >= rateLimiterMaxKeys {
+		for k := range l.hits {
+			delete(l.hits, k)
+			break
+		}
 	}
 	l.hits[key] = append(kept, now)
 	return true

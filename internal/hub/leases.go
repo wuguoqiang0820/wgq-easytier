@@ -11,10 +11,17 @@ import (
 	"time"
 )
 
+const (
+	maxLeasesPerUser      = 10
+	leaseLastSeenInterval = 5 * time.Minute
+)
+
 var (
-	ErrLeaseNotFound = errors.New("未找到对应的设备固定 IP 租约")
-	ErrIPConflict    = errors.New("该虚拟 IP 已被其他设备或账号占用")
-	deviceIDRe       = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{2,63}$`)
+	ErrLeaseNotFound  = errors.New("未找到对应的设备固定 IP 租约")
+	ErrLeaseAmbiguous = errors.New("多个账号存在相同 deviceId 的租约，请使用 deviceKey 指定目标")
+	ErrLeaseQuota     = errors.New("当前账号已达到最大设备租约配额上限")
+	ErrIPConflict     = errors.New("该虚拟 IP 已被其他设备或账号占用")
+	deviceIDRe        = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{2,63}$`)
 )
 
 // DeviceLease represents a persistent fixed virtual IPv4 assignment bound to (userId + deviceId).
@@ -134,7 +141,7 @@ func BuildLeaseIPFromHost(hostOctet int, networkCIDR string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if hostOctet <= 0 || uint32(hostOctet) >= (netEnd-netStart) {
+	if hostOctet <= 1 || int64(hostOctet) >= int64(netEnd-netStart) {
 		return "", fmt.Errorf("%w: 主机号 %d 超出网段 %s 范围", ErrInvalidRequest, hostOctet, networkCIDR)
 	}
 	return uint32ToIPv4CIDR(netStart+uint32(hostOctet), maskBits), nil
@@ -166,11 +173,52 @@ func (s *HubStore) EnsureLease(user PublicUser, deviceID, hostname, networkCIDR,
 	cleanHost := strings.TrimSpace(hostname)
 	key := makeDeviceKey(user.ID, cleanDevID)
 	now := time.Now().UTC()
+	srvU32, hasSrv := ipv4ToUint32(serverIPv4)
+
+	isLeaseValidInSubnet := func(ipStr string) (uint32, string, bool) {
+		curU32, ok := ipv4ToUint32(ipStr)
+		if !ok {
+			return 0, "", false
+		}
+		var b [4]byte
+		binary.BigEndian.PutUint32(b[:], curU32)
+		if !ipNet.Contains(net.IP(b[:])) || curU32 == netStart || curU32 == netStart+1 || curU32 == netEnd || (hasSrv && curU32 == srvU32) {
+			return 0, "", false
+		}
+		return curU32, uint32ToIPv4CIDR(curU32, maskBits), true
+	}
+
+	// Fast read-only path: avoid exclusive lock & disk rewrite when an up-to-date valid lease already exists.
+	var cached DeviceLease
+	var hit bool
+	if rErr := s.read(func(st *hubState) error {
+		for _, l := range st.Leases {
+			if l.DeviceKey != key {
+				continue
+			}
+			_, normIP, ok := isLeaseValidInSubnet(l.IPv4)
+			if !ok || normIP != l.IPv4 {
+				return nil
+			}
+			if l.Username != user.Username {
+				return nil
+			}
+			if cleanHost != "" && l.Hostname != cleanHost {
+				return nil
+			}
+			if now.Sub(l.LastSeenAt) < leaseLastSeenInterval {
+				cached = *l
+				hit = true
+			}
+			return nil
+		}
+		return nil
+	}); rErr == nil && hit {
+		return cached, nil
+	}
 
 	var result DeviceLease
 	err = s.update(func(st *hubState) error {
-		srvU32, hasSrv := ipv4ToUint32(serverIPv4)
-
 		// 1. Existing lease for this (userId + deviceId): keep IPv4 unchanged across restarts.
 		for _, l := range st.Leases {
 			if l.DeviceKey == key {
@@ -179,18 +227,29 @@ func (s *HubStore) EnsureLease(user PublicUser, deviceID, hostname, networkCIDR,
 					l.Hostname = cleanHost
 				}
 				l.LastSeenAt = now
-				// Keep existing IP as long as it is still inside the configured subnet and not colliding with serverIPv4.
-				if curU32, ok := ipv4ToUint32(l.IPv4); ok {
-					var b [4]byte
-					binary.BigEndian.PutUint32(b[:], curU32)
-					if ipNet.Contains(net.IP(b[:])) && curU32 != netStart && curU32 != netEnd && (!hasSrv || curU32 != srvU32) {
-						result = *l
-						return nil
-					}
+				if _, normIP, ok := isLeaseValidInSubnet(l.IPv4); ok {
+					l.IPv4 = normIP
+					result = *l
+					return nil
 				}
 				// Subnet changed underneath: re-allocate in new subnet below.
 				break
 			}
+		}
+
+		// Enforce per-user lease quota for non-admin members before allocating a brand-new lease.
+		exists := false
+		userLeaseCount := 0
+		for _, l := range st.Leases {
+			if l.DeviceKey == key {
+				exists = true
+			}
+			if l.UserID == user.ID {
+				userLeaseCount++
+			}
+		}
+		if !exists && user.Role != RoleAdmin && userLeaseCount >= maxLeasesPerUser {
+			return fmt.Errorf("%w（最多 %d 台设备，请先释放离线设备租约）", ErrLeaseQuota, maxLeasesPerUser)
 		}
 
 		// 2. Build set of reserved / occupied IPv4 addresses.
@@ -312,6 +371,43 @@ func (s *HubStore) ListLeases(actor PublicUser) ([]DeviceLease, error) {
 	return out, nil
 }
 
+func findTargetLeaseIndex(leases []*DeviceLease, actor PublicUser, targetID string) (int, error) {
+	// 1. Exact DeviceKey match always wins unambiguously.
+	for i, l := range leases {
+		if l.DeviceKey == targetID {
+			if actor.Role == RoleAdmin || l.UserID == actor.ID {
+				return i, nil
+			}
+			return -1, ErrForbidden
+		}
+	}
+	// 2. Fallback to bare DeviceID match among permitted leases; error if ambiguous across users.
+	matchedIdx := -1
+	matchedCount := 0
+	otherOwnerMatch := false
+	for i, l := range leases {
+		if l.DeviceID != targetID {
+			continue
+		}
+		if actor.Role == RoleAdmin || l.UserID == actor.ID {
+			matchedIdx = i
+			matchedCount++
+		} else {
+			otherOwnerMatch = true
+		}
+	}
+	if matchedCount > 1 {
+		return -1, ErrLeaseAmbiguous
+	}
+	if matchedIdx >= 0 {
+		return matchedIdx, nil
+	}
+	if otherOwnerMatch {
+		return -1, ErrForbidden
+	}
+	return -1, ErrLeaseNotFound
+}
+
 // UpdateLeaseIP updates a device's fixed IPv4 (marking pinned=true) with strict validation & conflict checks.
 func (s *HubStore) UpdateLeaseIP(actor PublicUser, deviceIDOrKey, rawIPv4, networkCIDR, serverIPv4 string) (DeviceLease, error) {
 	targetID := strings.TrimSpace(deviceIDOrKey)
@@ -325,23 +421,11 @@ func (s *HubStore) UpdateLeaseIP(actor PublicUser, deviceIDOrKey, rawIPv4, netwo
 
 	var updated DeviceLease
 	err = s.update(func(st *hubState) error {
-		var target *DeviceLease
-		var otherOwnerMatch bool
-		for _, l := range st.Leases {
-			if l.DeviceKey == targetID || l.DeviceID == targetID {
-				if actor.Role == RoleAdmin || l.UserID == actor.ID {
-					target = l
-					break
-				}
-				otherOwnerMatch = true
-			}
+		idx, findErr := findTargetLeaseIndex(st.Leases, actor, targetID)
+		if findErr != nil {
+			return findErr
 		}
-		if target == nil {
-			if otherOwnerMatch {
-				return ErrForbidden
-			}
-			return ErrLeaseNotFound
-		}
+		target := st.Leases[idx]
 
 		// Conflict check against all other leases and other users' static IPs.
 		for _, l := range st.Leases {
@@ -379,22 +463,9 @@ func (s *HubStore) DeleteLease(actor PublicUser, deviceIDOrKey string) error {
 		return fmt.Errorf("%w: 缺少 deviceId", ErrInvalidRequest)
 	}
 	return s.update(func(st *hubState) error {
-		idx := -1
-		otherOwnerMatch := false
-		for i, l := range st.Leases {
-			if l.DeviceKey == targetID || l.DeviceID == targetID {
-				if actor.Role == RoleAdmin || l.UserID == actor.ID {
-					idx = i
-					break
-				}
-				otherOwnerMatch = true
-			}
-		}
-		if idx < 0 {
-			if otherOwnerMatch {
-				return ErrForbidden
-			}
-			return ErrLeaseNotFound
+		idx, findErr := findTargetLeaseIndex(st.Leases, actor, targetID)
+		if findErr != nil {
+			return findErr
 		}
 		st.Leases = append(st.Leases[:idx], st.Leases[idx+1:]...)
 		return nil

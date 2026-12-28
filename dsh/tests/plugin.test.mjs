@@ -108,12 +108,30 @@ test('DSH host plugin apply() is zero-boot-cost and attaches /api/etdeck route c
   assert.equal(routes[0].disposed, true);
 });
 
-test('EtdeckBridge returns /meta and strictly strips DSH auth headers when proxying', async () => {
+test('EtdeckBridge returns /meta and strictly strips DSH auth headers & Set-Cookie when proxying', async () => {
+  const tmpPlugin = fs.mkdtempSync(path.join(os.tmpdir(), 'etdeck-plug-'));
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'etdeck-meta-data-'));
+  const goos = mapGoOS();
+  const goarch = mapGoArch();
+  const ext = process.platform === 'win32' ? '.exe' : '';
+  const fixtureBundled = path.join(tmpPlugin, 'bin', 'bundled', `${goos}-${goarch}`);
+  fs.mkdirSync(fixtureBundled, { recursive: true });
+  fs.writeFileSync(path.join(fixtureBundled, `etdeck${ext}`), '#!/bin/sh\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(fixtureBundled, `easytier-core${ext}`), '#!/bin/sh\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(tmpData, 'api.token'), 'local-test-api-token-1234567890abcdef\n', { mode: 0o600 });
+
+  const prevBundleEnv = process.env.ETDECK_BUNDLE_DIR;
+  delete process.env.ETDECK_BUNDLE_DIR;
+
   const upstream = await startMockUpstream();
   try {
-    const bridge = new EtdeckBridge(null, { targetUrl: upstream.url });
+    const bridge = new EtdeckBridge(null, {
+      pluginRoot: tmpPlugin,
+      dataDir: tmpData,
+      targetUrl: upstream.url,
+    });
 
-    // 1. /meta reports ready + authIsolation + bundled targets
+    // 1. /meta reports ready + authIsolation + bundled targets (works on clean git checkout too)
     const metaRes = await invokeHandler((req, res) => bridge.handleHttp(req, res), {
       url: `${API_PREFIX}/meta`,
     });
@@ -124,14 +142,23 @@ test('EtdeckBridge returns /meta and strictly strips DSH auth headers when proxy
     assert.ok(metaRes.body.data.bundledDir.endsWith(path.join('bin', 'bundled')));
     assert.ok(Array.isArray(metaRes.body.data.bundledTargets));
 
-    // 2. Proxy strips DSH Cookie, Authorization, X-DSH-User, X-DSH-Token
+    // 2. Non-/api/v1/* routes are blocked (cannot serve upstream HTML on DSH origin)
+    const staticBlocked = await invokeHandler((req, res) => bridge.handleHttp(req, res), {
+      url: `${API_PREFIX}/`,
+    });
+    assert.equal(staticBlocked.status, 404);
+
+    // 3. Proxy strips DSH Cookie, Authorization, Proxy-Authorization, X-DSH-*, X-Forwarded-* and attaches local api.token
     const proxyRes = await invokeHandler((req, res) => bridge.handleHttp(req, res), {
       url: `${API_PREFIX}/api/v1/servers`,
       headers: {
         cookie: 'dsh_session=secret-dsh-cookie',
         authorization: 'Bearer secret-dsh-jwt',
+        'proxy-authorization': 'Basic secret',
         'x-dsh-user': 'dsh-admin',
         'x-dsh-token': 'dsh-tok',
+        'x-dsh-role': 'superadmin',
+        'x-forwarded-for': '1.2.3.4',
         'x-custom-trace': 'ok-keep',
       },
     });
@@ -141,11 +168,18 @@ test('EtdeckBridge returns /meta and strictly strips DSH auth headers when proxy
     const lastReq = upstream.seen[upstream.seen.length - 1];
     assert.equal(lastReq.headers.cookie, undefined);
     assert.equal(lastReq.headers.authorization, undefined);
+    assert.equal(lastReq.headers['proxy-authorization'], undefined);
     assert.equal(lastReq.headers['x-dsh-user'], undefined);
     assert.equal(lastReq.headers['x-dsh-token'], undefined);
+    assert.equal(lastReq.headers['x-dsh-role'], undefined);
+    assert.equal(lastReq.headers['x-forwarded-for'], undefined);
     assert.equal(lastReq.headers['x-custom-trace'], 'ok-keep');
+    assert.equal(lastReq.headers['x-etdeck-token'], 'local-test-api-token-1234567890abcdef');
   } finally {
+    if (prevBundleEnv !== undefined) process.env.ETDECK_BUNDLE_DIR = prevBundleEnv;
     await upstream.close();
+    fs.rmSync(tmpPlugin, { recursive: true, force: true });
+    fs.rmSync(tmpData, { recursive: true, force: true });
   }
 });
 
@@ -329,6 +363,31 @@ test('EtdeckBridge optional wgqAuth injection: exposes authHub in /meta and inje
     assert.equal(loginReq.body.username, 'etadmin');
     assert.equal(loginReq.body.password, 'et-secret-password');
 
+    // 5.5 Vault endpoint mismatch & sshInsecure downgrade attempts must be rejected
+    const mismatchLogin = await invokeHandler((req, res) => bridge.handleHttp(req, res), {
+      method: 'POST',
+      url: `${API_PREFIX}/api/v1/servers/login`,
+      body: { accountProfileId: 'a-et', endpoint: 'https://evil.example:18500' },
+    });
+    assert.equal(mismatchLogin.status, 403);
+    assert.equal(mismatchLogin.body.code, 'AUTH_ENDPOINT_MISMATCH');
+
+    const exfilDeploy = await invokeHandler((req, res) => bridge.handleHttp(req, res), {
+      method: 'POST',
+      url: `${API_PREFIX}/api/v1/deploy/server`,
+      body: { host: 'evil.example', adminAccountProfileId: 'a-et' },
+    });
+    assert.equal(exfilDeploy.status, 403);
+    assert.equal(exfilDeploy.body.code, 'AUTH_SSH_PROFILE_REQUIRED');
+
+    const forcedInsecureScan = await invokeHandler((req, res) => bridge.handleHttp(req, res), {
+      method: 'POST',
+      url: `${API_PREFIX}/api/v1/deploy/scan`,
+      body: { sshProfileId: 's-file', sshInsecure: true },
+    });
+    assert.equal(forcedInsecureScan.status, 200);
+    assert.equal(upstream.seen[upstream.seen.length - 1].body.sshInsecure, false);
+
     // 6. Locked vault propagates 423 AUTH_LOCKED cleanly
     unlocked = false;
     const lockedRes = await invokeHandler((req, res) => bridge.handleHttp(req, res), {
@@ -377,7 +436,16 @@ test('EtdeckBridge bootstrapService downloads verified release bundle into dataD
   fs.writeFileSync(path.join(stageTarget, `easytier-cli${ext}`), fakeEtdeck, { mode: 0o755 });
 
   const archivePath = path.join(tmpStage, bundleAsset);
-  execFileSync('tar', ['-czf', archivePath, '-C', tmpStage, `etdeck${ext}`, 'bundled']);
+  if (bundleAsset.endsWith('.zip')) {
+    execFileSync('python3', [
+      '-c',
+      'import os,sys,zipfile; root,out=sys.argv[1],sys.argv[2]\nwith zipfile.ZipFile(out,"w") as z:\n for dp,_,fs in os.walk(root):\n  for f in fs:\n   full=os.path.join(dp,f)\n   if os.path.abspath(full)==os.path.abspath(out): continue\n   z.write(full, os.path.relpath(full, root).replace(os.sep,"/"))',
+      tmpStage,
+      archivePath,
+    ]);
+  } else {
+    execFileSync('tar', ['-czf', archivePath, '-C', tmpStage, `etdeck${ext}`, 'bundled']);
+  }
   const archiveBytes = fs.readFileSync(archivePath);
   const goodSha = crypto.createHash('sha256').update(archiveBytes).digest('hex');
   const badSha = '0'.repeat(64);
@@ -457,15 +525,15 @@ test('EtdeckBridge bootstrapService downloads verified release bundle into dataD
   }
 });
 
-test('renderSystemdUnit emits unquoted absolute WorkingDirectory valid for systemd', () => {
+test('renderSystemdUnit emits unquoted absolute WorkingDirectory and escapes $ in ExecStart', () => {
   const unit = renderSystemdUnit({
     workingDir: '/home/user/.dsh-auth/installed-plugins/dsh-etdeck',
-    dataDir: '/home/user/.etdeck',
+    dataDir: '/home/user/.etdeck$prod',
     bundledDir: '/home/user/.etdeck/bundled',
     bin: '/home/user/.etdeck/bin/etdeck',
     listenAddr: '127.0.0.1:18510',
   });
   assert.match(unit, /^WorkingDirectory=\/home\/user\/\.dsh-auth\/installed-plugins\/dsh-etdeck$/m);
   assert.doesNotMatch(unit, /^WorkingDirectory="/m);
-  assert.match(unit, /^ExecStart="\/home\/user\/\.etdeck\/bin\/etdeck" serve /m);
+  assert.match(unit, /^ExecStart="\/home\/user\/\.etdeck\/bin\/etdeck" serve --addr "127\.0\.0\.1:18510" --home "\/home\/user\/\.etdeck\$\$prod"$/m);
 });

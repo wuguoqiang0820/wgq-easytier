@@ -5,6 +5,7 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -14,23 +15,35 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
 
+	"wgq-easytier/internal/atomicfile"
 	"wgq-easytier/internal/easytier"
 	"wgq-easytier/internal/flock"
 )
 
 const (
-	hubStateVersion = 1
-	encPrefix       = "enc:v1:"
-	RoleAdmin       = "admin"
-	RoleUser        = "user"
-	sessionTTL      = 30 * 24 * time.Hour
+	hubStateVersion    = 1
+	encPrefix          = "enc:v1:"
+	RoleAdmin          = "admin"
+	RoleUser           = "user"
+	sessionTTL         = 30 * 24 * time.Hour
+	maxSessionsPerUser = 16
 )
+
+var dummyBcryptHash []byte
+
+func init() {
+	h, err := bcrypt.GenerateFromPassword([]byte("wgq-easytier-dummy-equalizer"), bcrypt.DefaultCost)
+	if err == nil {
+		dummyBcryptHash = h
+	}
+}
 
 var (
 	ErrUserExists     = errors.New("用户名已存在")
@@ -106,7 +119,7 @@ type hubState struct {
 type HubStore struct {
 	dir    string
 	key    []byte
-	lockMu sync.Mutex
+	lockMu sync.RWMutex
 }
 
 func OpenStore(dir string) (*HubStore, error) {
@@ -213,13 +226,24 @@ func (s *HubStore) createUserInternal(username, password, role, assignedIPv4 str
 
 	var created PublicUser
 	now := time.Now().UTC()
+	assignedU32, hasAssignedIP := ipv4ToUint32(assignedIPv4)
 	err = s.update(func(st *hubState) error {
+		pruneExpiredSessions(st, now)
 		for _, u := range st.Users {
 			if strings.EqualFold(u.Username, username) {
 				return ErrUserExists
 			}
-			if assignedIPv4 != "" && u.AssignedIPv4 == assignedIPv4 {
-				return fmt.Errorf("%w: 虚拟 IP %s 已被账号 %s 占用", ErrInvalidRequest, assignedIPv4, u.Username)
+			if hasAssignedIP {
+				if u32, ok := ipv4ToUint32(u.AssignedIPv4); ok && u32 == assignedU32 {
+					return fmt.Errorf("%w: 虚拟 IP %s 已被账号 %s 占用", ErrInvalidRequest, assignedIPv4, u.Username)
+				}
+			}
+		}
+		if hasAssignedIP {
+			for _, l := range st.Leases {
+				if u32, ok := ipv4ToUint32(l.IPv4); ok && u32 == assignedU32 {
+					return fmt.Errorf("%w: 虚拟 IP %s 已被设备 %s (%s) 租用", ErrInvalidRequest, assignedIPv4, l.DeviceID, l.Username)
+				}
 			}
 		}
 		u := &User{
@@ -243,28 +267,59 @@ func (s *HubStore) createUserInternal(username, password, role, assignedIPv4 str
 
 func (s *HubStore) Authenticate(username, password string) (string, PublicUser, error) {
 	username = strings.TrimSpace(username)
+
+	// 1. Short shared read to snapshot user's bcrypt hash without blocking other requests.
+	var foundID string
+	var foundHash string
+	var foundDisabled bool
+	if err := s.read(func(st *hubState) error {
+		for _, u := range st.Users {
+			if strings.EqualFold(u.Username, username) {
+				foundID = u.ID
+				foundHash = u.PasswordHash
+				foundDisabled = u.Disabled
+				break
+			}
+		}
+		return nil
+	}); err != nil {
+		return "", PublicUser{}, err
+	}
+
+	// 2. Run bcrypt outside all locks; run against dummy hash when user is absent to prevent username timing oracle.
+	if foundID == "" {
+		if len(dummyBcryptHash) > 0 {
+			_ = bcrypt.CompareHashAndPassword(dummyBcryptHash, []byte(password))
+		}
+		return "", PublicUser{}, ErrInvalidCreds
+	}
+	if bcrypt.CompareHashAndPassword([]byte(foundHash), []byte(password)) != nil {
+		return "", PublicUser{}, ErrInvalidCreds
+	}
+	if foundDisabled {
+		return "", PublicUser{}, ErrUserDisabled
+	}
+
+	// 3. Acquire exclusive lock briefly to re-verify state and record the new session.
 	var rawToken string
 	var pub PublicUser
 	now := time.Now().UTC()
-
 	err := s.update(func(st *hubState) error {
 		pruneExpiredSessions(st, now)
 		var target *User
 		for _, u := range st.Users {
-			if strings.EqualFold(u.Username, username) {
+			if u.ID == foundID {
 				target = u
 				break
 			}
 		}
-		if target == nil {
-			return ErrInvalidCreds
-		}
-		if bcrypt.CompareHashAndPassword([]byte(target.PasswordHash), []byte(password)) != nil {
+		if target == nil || target.PasswordHash != foundHash {
 			return ErrInvalidCreds
 		}
 		if target.Disabled {
 			return ErrUserDisabled
 		}
+		capUserSessions(st, target.ID, maxSessionsPerUser-1)
 		rawToken = "et_sess_" + randomSecret(32)
 		st.Sessions = append(st.Sessions, &Session{
 			TokenHash: hashToken(rawToken),
@@ -283,13 +338,13 @@ func (s *HubStore) ValidateSession(rawToken string) (PublicUser, error) {
 	if rawToken == "" {
 		return PublicUser{}, ErrUnauthorized
 	}
-	th := hashToken(rawToken)
+	th := []byte(hashToken(rawToken))
 	now := time.Now().UTC()
 	var pub PublicUser
 	err := s.read(func(st *hubState) error {
 		var uid string
 		for _, sess := range st.Sessions {
-			if sess.TokenHash == th && sess.ExpiresAt.After(now) {
+			if sess.ExpiresAt.After(now) && subtle.ConstantTimeCompare([]byte(sess.TokenHash), th) == 1 {
 				uid = sess.UserID
 				break
 			}
@@ -312,11 +367,13 @@ func (s *HubStore) ValidateSession(rawToken string) (PublicUser, error) {
 }
 
 func (s *HubStore) RevokeSession(rawToken string) error {
-	th := hashToken(strings.TrimSpace(rawToken))
+	th := []byte(hashToken(strings.TrimSpace(rawToken)))
+	now := time.Now().UTC()
 	return s.update(func(st *hubState) error {
+		pruneExpiredSessions(st, now)
 		kept := st.Sessions[:0]
 		for _, sess := range st.Sessions {
-			if sess.TokenHash != th {
+			if subtle.ConstantTimeCompare([]byte(sess.TokenHash), th) != 1 {
 				kept = append(kept, sess)
 			}
 		}
@@ -329,11 +386,33 @@ func (s *HubStore) ChangePassword(userID, oldPass, newPass string) error {
 	if len(newPass) < 6 {
 		return fmt.Errorf("%w: 新密码长度至少 6 位", ErrInvalidRequest)
 	}
+	var curHash string
+	var found bool
+	if err := s.read(func(st *hubState) error {
+		for _, u := range st.Users {
+			if u.ID == userID {
+				curHash = u.PasswordHash
+				found = true
+				break
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if !found {
+		return ErrNotFound
+	}
+	if bcrypt.CompareHashAndPassword([]byte(curHash), []byte(oldPass)) != nil {
+		return ErrInvalidCreds
+	}
 	newHash, err := bcrypt.GenerateFromPassword([]byte(newPass), bcrypt.DefaultCost)
 	if err != nil {
 		return err
 	}
+	now := time.Now().UTC()
 	return s.update(func(st *hubState) error {
+		pruneExpiredSessions(st, now)
 		var target *User
 		for _, u := range st.Users {
 			if u.ID == userID {
@@ -344,11 +423,11 @@ func (s *HubStore) ChangePassword(userID, oldPass, newPass string) error {
 		if target == nil {
 			return ErrNotFound
 		}
-		if bcrypt.CompareHashAndPassword([]byte(target.PasswordHash), []byte(oldPass)) != nil {
+		if target.PasswordHash != curHash {
 			return ErrInvalidCreds
 		}
 		target.PasswordHash = string(newHash)
-		target.UpdatedAt = time.Now().UTC()
+		target.UpdatedAt = now
 		revokeUserSessions(st, userID)
 		return nil
 	})
@@ -416,7 +495,9 @@ func (s *HubStore) UpdateUser(actorID, targetID string, patch UserUpdate) (Publi
 
 	var updated PublicUser
 	var becameDisabled bool
+	now := time.Now().UTC()
 	err := s.update(func(st *hubState) error {
+		pruneExpiredSessions(st, now)
 		var target *User
 		activeAdmins := 0
 		for _, u := range st.Users {
@@ -439,9 +520,21 @@ func (s *HubStore) UpdateUser(actorID, targetID string, patch UserUpdate) (Publi
 		if patch.AssignedIPv4 != nil {
 			ip := strings.TrimSpace(*patch.AssignedIPv4)
 			if ip != "" {
-				for _, u := range st.Users {
-					if u.ID != targetID && u.AssignedIPv4 == ip {
-						return fmt.Errorf("%w: 虚拟 IP %s 已被账号 %s 占用", ErrInvalidRequest, ip, u.Username)
+				targetU32, hasIP := ipv4ToUint32(ip)
+				if hasIP {
+					for _, u := range st.Users {
+						if u.ID != targetID {
+							if u32, ok := ipv4ToUint32(u.AssignedIPv4); ok && u32 == targetU32 {
+								return fmt.Errorf("%w: 虚拟 IP %s 已被账号 %s 占用", ErrInvalidRequest, ip, u.Username)
+							}
+						}
+					}
+					for _, l := range st.Leases {
+						if l.UserID != targetID {
+							if u32, ok := ipv4ToUint32(l.IPv4); ok && u32 == targetU32 {
+								return fmt.Errorf("%w: 虚拟 IP %s 已被设备 %s (%s) 租用", ErrInvalidRequest, ip, l.DeviceID, l.Username)
+							}
+						}
 					}
 				}
 			}
@@ -486,7 +579,9 @@ func (s *HubStore) DeleteUser(actorID, targetID string) error {
 	if actorID == targetID {
 		return ErrCannotDelSelf
 	}
+	now := time.Now().UTC()
 	return s.update(func(st *hubState) error {
+		pruneExpiredSessions(st, now)
 		idx := -1
 		activeAdmins := 0
 		for i, u := range st.Users {
@@ -531,9 +626,39 @@ func revokeUserSessions(st *hubState, userID string) {
 	st.Sessions = kept
 }
 
+func capUserSessions(st *hubState, userID string, maxKeep int) {
+	if maxKeep <= 0 {
+		revokeUserSessions(st, userID)
+		return
+	}
+	var userSessions []*Session
+	for _, s := range st.Sessions {
+		if s.UserID == userID {
+			userSessions = append(userSessions, s)
+		}
+	}
+	if len(userSessions) <= maxKeep {
+		return
+	}
+	sort.Slice(userSessions, func(i, j int) bool {
+		return userSessions[i].CreatedAt.Before(userSessions[j].CreatedAt)
+	})
+	drop := make(map[*Session]bool, len(userSessions)-maxKeep)
+	for i := 0; i < len(userSessions)-maxKeep; i++ {
+		drop[userSessions[i]] = true
+	}
+	kept := st.Sessions[:0]
+	for _, s := range st.Sessions {
+		if !drop[s] {
+			kept = append(kept, s)
+		}
+	}
+	st.Sessions = kept
+}
+
 func (s *HubStore) read(fn func(*hubState) error) error {
-	s.lockMu.Lock()
-	defer s.lockMu.Unlock()
+	s.lockMu.RLock()
+	defer s.lockMu.RUnlock()
 	unlock, err := flock.OpenAndLock(s.lockPath(), false)
 	if err != nil {
 		return err
@@ -597,11 +722,7 @@ func (s *HubStore) saveUnlocked(st *hubState) error {
 	if err != nil {
 		return err
 	}
-	tmp := s.statePath() + ".tmp"
-	if err := os.WriteFile(tmp, []byte(enc), 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, s.statePath())
+	return atomicfile.WriteFile(s.statePath(), []byte(enc), 0o600)
 }
 
 func (s *HubStore) encryptBytes(plain []byte) (string, error) {
@@ -640,16 +761,22 @@ func (s *HubStore) decryptBytes(text string) ([]byte, error) {
 }
 
 func loadOrCreateMasterKey(path string) ([]byte, error) {
-	if raw, err := os.ReadFile(path); err == nil {
-		if decoded, err := base64.RawStdEncoding.DecodeString(strings.TrimSpace(string(raw))); err == nil && len(decoded) == 32 {
-			return decoded, nil
+	raw, err := os.ReadFile(path)
+	if err == nil {
+		decoded, decErr := base64.RawStdEncoding.DecodeString(strings.TrimSpace(string(raw)))
+		if decErr != nil || len(decoded) != 32 {
+			return nil, fmt.Errorf("主密钥文件 %s 格式损坏（拒绝覆盖以免数据丢失）", path)
 		}
+		return decoded, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("读取主密钥文件 %s 失败: %w", path, err)
 	}
 	key := make([]byte, 32)
 	if _, err := io.ReadFull(rand.Reader, key); err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(path, []byte(base64.RawStdEncoding.EncodeToString(key)+"\n"), 0o600); err != nil {
+	if err := atomicfile.WriteFileExclusive(path, []byte(base64.RawStdEncoding.EncodeToString(key)+"\n"), 0o600); err != nil {
 		return nil, err
 	}
 	return key, nil

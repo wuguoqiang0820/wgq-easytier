@@ -74,13 +74,61 @@ func TestWebAPIEndToEndIndependentAuth(t *testing.T) {
 		if body != nil {
 			_ = json.NewEncoder(&buf).Encode(body)
 		}
-		req := httptest.NewRequest(method, path, &buf)
+		req := httptest.NewRequest(method, "http://127.0.0.1:18510"+path, &buf)
 		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Etdeck-Token", localApp.Store.LocalAPIToken())
 		rr := httptest.NewRecorder()
 		webSrv.ServeHTTP(rr, req)
 		var out map[string]any
 		_ = json.Unmarshal(rr.Body.Bytes(), &out)
 		return rr.Code, out
+	}
+
+	// 0. Security checks: DNS rebinding, missing token, cross-site CSRF, and text/plain Content-Type must be rejected
+	{
+		// DNS rebinding Host rejected
+		rr := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "http://evil.example:18510/api/v1/servers", nil)
+		req.Header.Set("X-Etdeck-Token", localApp.Store.LocalAPIToken())
+		webSrv.ServeHTTP(rr, req)
+		if rr.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for non-loopback Host, got %d", rr.Code)
+		}
+
+		// Missing auth token rejected (except /api/v1/health)
+		rr = httptest.NewRecorder()
+		webSrv.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18510/api/v1/servers", nil))
+		if rr.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 without auth token, got %d", rr.Code)
+		}
+
+		// /api/v1/health succeeds on loopback without auth token
+		rr = httptest.NewRecorder()
+		webSrv.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18510/api/v1/health", nil))
+		if rr.Code != http.StatusOK {
+			t.Fatalf("expected 200 for /api/v1/health, got %d", rr.Code)
+		}
+
+		// Cross-site Origin rejected
+		rr = httptest.NewRecorder()
+		req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18510/api/v1/servers/login", bytes.NewBufferString(`{}`))
+		req.Header.Set("Origin", "https://attacker.example")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Etdeck-Token", localApp.Store.LocalAPIToken())
+		webSrv.ServeHTTP(rr, req)
+		if rr.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for cross-origin request, got %d", rr.Code)
+		}
+
+		// CORS-simple text/plain Content-Type rejected
+		rr = httptest.NewRecorder()
+		req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18510/api/v1/servers/login", bytes.NewBufferString(`{}`))
+		req.Header.Set("Content-Type", "text/plain")
+		req.Header.Set("X-Etdeck-Token", localApp.Store.LocalAPIToken())
+		webSrv.ServeHTTP(rr, req)
+		if rr.Code != http.StatusUnsupportedMediaType {
+			t.Fatalf("expected 415 for text/plain JSON body, got %d", rr.Code)
+		}
 	}
 
 	// 1. Login with independent admin account (TOFU pins cert automatically)
@@ -186,10 +234,29 @@ func TestWebAPIEndToEndIndependentAuth(t *testing.T) {
 		t.Fatalf("DELETE mesh/leases failed: code=%d res=%v", code, res)
 	}
 
-	// 5. Static Web UI index serves cleanly
+	// 5. Static Web UI index serves cleanly and sets SameSite=Strict CSRF cookie
 	rr := httptest.NewRecorder()
-	webSrv.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/", nil))
+	webSrv.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18510/", nil))
 	if rr.Code != 200 || !bytes.Contains(rr.Body.Bytes(), []byte("wgq-easytier")) {
 		t.Fatalf("expected static index.html, got code=%d", rr.Code)
+	}
+	var csrfCookie *http.Cookie
+	for _, c := range rr.Result().Cookies() {
+		if c.Name == csrfCookieName {
+			csrfCookie = c
+			break
+		}
+	}
+	if csrfCookie == nil || csrfCookie.Value == "" || csrfCookie.SameSite != http.SameSiteStrictMode {
+		t.Fatalf("expected SameSite=Strict CSRF cookie on GET /, got %+v", csrfCookie)
+	}
+	// Verify double-submit CSRF cookie+header works for browser UI without X-Etdeck-Token
+	rr2 := httptest.NewRecorder()
+	req2 := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18510/api/v1/servers", nil)
+	req2.AddCookie(csrfCookie)
+	req2.Header.Set("X-Etdeck-CSRF", csrfCookie.Value)
+	webSrv.ServeHTTP(rr2, req2)
+	if rr2.Code != http.StatusOK {
+		t.Fatalf("expected 200 with double-submit CSRF cookie+header, got %d", rr2.Code)
 	}
 }

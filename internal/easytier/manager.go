@@ -3,6 +3,9 @@ package easytier
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -50,14 +53,37 @@ type managedInstance struct {
 type Manager struct {
 	mu        sync.Mutex
 	runDir    string
+	closed    bool
 	instances map[string]*managedInstance
+	opLocks   map[string]*sync.Mutex
 }
 
 func NewManager(runDir string) *Manager {
 	return &Manager{
 		runDir:    runDir,
 		instances: make(map[string]*managedInstance),
+		opLocks:   make(map[string]*sync.Mutex),
 	}
+}
+
+func (m *Manager) opLockFor(serverID string) *sync.Mutex {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.opLocks == nil {
+		m.opLocks = make(map[string]*sync.Mutex)
+	}
+	lk, ok := m.opLocks[serverID]
+	if !ok {
+		lk = &sync.Mutex{}
+		m.opLocks[serverID] = lk
+	}
+	return lk
+}
+
+func randomHexNonce(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
 }
 
 // Start launches or restarts a managed easytier-core instance for serverID.
@@ -65,7 +91,22 @@ func (m *Manager) Start(ctx context.Context, serverID string, bin BinaryPair, cf
 	if strings.TrimSpace(bin.CorePath) == "" {
 		return RunnerStatus{}, fmt.Errorf("未找到 easytier-core 二进制")
 	}
-	_ = m.Stop(serverID)
+	if err := ctx.Err(); err != nil {
+		return RunnerStatus{}, err
+	}
+
+	opLk := m.opLockFor(serverID)
+	opLk.Lock()
+	defer opLk.Unlock()
+
+	m.mu.Lock()
+	isClosed := m.closed
+	m.mu.Unlock()
+	if isClosed {
+		return RunnerStatus{}, errors.New("easytier 进程管理器已关闭")
+	}
+
+	_ = m.stopLocked(serverID)
 
 	if err := os.MkdirAll(m.runDir, 0o700); err != nil {
 		return RunnerStatus{}, err
@@ -76,7 +117,7 @@ func (m *Manager) Start(ctx context.Context, serverID string, bin BinaryPair, cf
 		return RunnerStatus{}, err
 	}
 	rpcPortal := fmt.Sprintf("127.0.0.1:%d", rpcPort)
-	cfgPath := filepath.Join(m.runDir, fmt.Sprintf("client-%s.toml", sanitizeID(serverID)))
+	cfgPath := filepath.Join(m.runDir, fmt.Sprintf("client-%s-%s.toml", sanitizeID(serverID), randomHexNonce(4)))
 
 	var startupLogs []string
 	var bypass *BypassGroup
@@ -116,6 +157,7 @@ func (m *Manager) Start(ctx context.Context, serverID string, bin BinaryPair, cf
 		"--rpc-portal-whitelist", "127.0.0.1/32",
 	}
 	cmd := exec.CommandContext(runCtx, bin.CorePath, args...)
+	configureManagedCmd(cmd)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		cancel()
@@ -170,9 +212,19 @@ func (m *Manager) Start(ctx context.Context, serverID string, bin BinaryPair, cf
 		},
 	}
 
-	go inst.captureLogs("stdout", stdout)
-	go inst.captureLogs("stderr", stderr)
+	var logWG sync.WaitGroup
+	logWG.Add(2)
 	go func() {
+		defer logWG.Done()
+		inst.captureLogs("stdout", stdout)
+	}()
+	go func() {
+		defer logWG.Done()
+		inst.captureLogs("stderr", stderr)
+	}()
+	go func() {
+		// Wait for stdout/stderr readers to drain completely before cmd.Wait() per os/exec contract.
+		logWG.Wait()
 		err := cmd.Wait()
 		if bypass != nil {
 			bypass.Close()
@@ -188,6 +240,11 @@ func (m *Manager) Start(ctx context.Context, serverID string, bin BinaryPair, cf
 	}()
 
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		stopInstance(inst)
+		return RunnerStatus{}, errors.New("easytier 进程管理器已关闭")
+	}
 	m.instances[serverID] = inst
 	m.mu.Unlock()
 
@@ -203,12 +260,36 @@ func (m *Manager) Start(ctx context.Context, serverID string, bin BinaryPair, cf
 		return st, fmt.Errorf("easytier-core 启动后立即退出: %s", detail)
 	case <-time.After(400 * time.Millisecond):
 	case <-ctx.Done():
+		_ = m.stopLocked(serverID)
+		return RunnerStatus{}, ctx.Err()
 	}
 
 	return inst.snapshotStatus(), nil
 }
 
-func (m *Manager) Stop(serverID string) error {
+func stopInstance(inst *managedInstance) {
+	if inst == nil {
+		return
+	}
+	inst.cancel()
+	if inst.bypass != nil {
+		inst.bypass.Close()
+	}
+	select {
+	case <-inst.doneCh:
+	case <-time.After(3500 * time.Millisecond):
+		if inst.cmd.Process != nil {
+			_ = inst.cmd.Process.Kill()
+		}
+		select {
+		case <-inst.doneCh:
+		case <-time.After(2 * time.Second):
+		}
+	}
+	_ = os.Remove(inst.configPath)
+}
+
+func (m *Manager) stopLocked(serverID string) error {
 	m.mu.Lock()
 	inst, ok := m.instances[serverID]
 	if ok {
@@ -218,27 +299,30 @@ func (m *Manager) Stop(serverID string) error {
 	if !ok {
 		return nil
 	}
-	inst.cancel()
-	if inst.bypass != nil {
-		inst.bypass.Close()
-	}
-	select {
-	case <-inst.doneCh:
-	case <-time.After(3 * time.Second):
-		if inst.cmd.Process != nil {
-			_ = inst.cmd.Process.Kill()
-		}
-		<-inst.doneCh
-	}
-	_ = os.Remove(inst.configPath)
+	stopInstance(inst)
 	return nil
+}
+
+func (m *Manager) Stop(serverID string) error {
+	opLk := m.opLockFor(serverID)
+	opLk.Lock()
+	defer opLk.Unlock()
+	return m.stopLocked(serverID)
 }
 
 func (m *Manager) StopAll() {
 	m.mu.Lock()
+	m.closed = true
 	ids := make([]string, 0, len(m.instances))
+	seen := make(map[string]bool, len(m.instances))
 	for id := range m.instances {
 		ids = append(ids, id)
+		seen[id] = true
+	}
+	for id := range m.opLocks {
+		if !seen[id] {
+			ids = append(ids, id)
+		}
 	}
 	m.mu.Unlock()
 	for _, id := range ids {

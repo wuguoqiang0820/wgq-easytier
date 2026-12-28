@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -20,12 +21,30 @@ import (
 	"wgq-easytier/internal/store"
 )
 
+type cachedHubClient struct {
+	hubURL      string
+	token       string
+	fingerprint string
+	client      *hub.Client
+}
+
 type App struct {
 	Store   *store.Store
 	Manager *easytier.Manager
 
+	appCtx    context.Context
+	appCancel context.CancelFunc
+	bgWG      sync.WaitGroup
+
 	syncMu     sync.Mutex
 	syncCancel context.CancelFunc
+
+	hubClientsMu sync.Mutex
+	hubClients   map[string]*cachedHubClient
+	closed       bool
+
+	srvOpMu    sync.Mutex
+	srvOpLocks map[string]*sync.Mutex
 }
 
 func New(home string) (*App, error) {
@@ -33,19 +52,49 @@ func New(home string) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
+	appCtx, appCancel := context.WithCancel(context.Background())
 	return &App{
-		Store:   st,
-		Manager: easytier.NewManager(st.RunDir()),
+		Store:      st,
+		Manager:    easytier.NewManager(st.RunDir()),
+		appCtx:     appCtx,
+		appCancel:  appCancel,
+		hubClients: make(map[string]*cachedHubClient),
+		srvOpLocks: make(map[string]*sync.Mutex),
 	}, nil
 }
 
+func (a *App) serverLock(serverID string) *sync.Mutex {
+	a.srvOpMu.Lock()
+	defer a.srvOpMu.Unlock()
+	if a.srvOpLocks == nil {
+		a.srvOpLocks = make(map[string]*sync.Mutex)
+	}
+	lk, ok := a.srvOpLocks[serverID]
+	if !ok {
+		lk = &sync.Mutex{}
+		a.srvOpLocks[serverID] = lk
+	}
+	return lk
+}
+
 func (a *App) Close() {
+	a.hubClientsMu.Lock()
+	a.closed = true
+	a.hubClientsMu.Unlock()
+
+	if a.appCancel != nil {
+		a.appCancel()
+	}
 	a.syncMu.Lock()
 	if a.syncCancel != nil {
 		a.syncCancel()
 		a.syncCancel = nil
 	}
 	a.syncMu.Unlock()
+
+	// Wait for background sync and AutoJoin goroutines to finish before tearing down clients/runners.
+	a.bgWG.Wait()
+	a.closeHubClients()
 	a.Manager.StopAll()
 }
 
@@ -55,12 +104,14 @@ func (a *App) Close() {
 func (a *App) StartBackgroundSync() {
 	a.syncMu.Lock()
 	defer a.syncMu.Unlock()
-	if a.syncCancel != nil {
+	if a.syncCancel != nil || a.appCtx.Err() != nil {
 		return
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(a.appCtx)
 	a.syncCancel = cancel
+	a.bgWG.Add(1)
 	go func() {
+		defer a.bgWG.Done()
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
 		for {
@@ -85,6 +136,9 @@ func (a *App) localDeviceHostname(username string) string {
 // AutoJoinSavedMeshes restores previously joined meshes (AutoJoin=true) asynchronously
 // when `etdeck serve` starts, automatically restoring fixed IP tunnels and port forwards.
 func (a *App) AutoJoinSavedMeshes(ctx context.Context) {
+	if a.appCtx.Err() != nil {
+		return
+	}
 	list, err := a.Store.ListServers()
 	if err != nil {
 		return
@@ -94,8 +148,21 @@ func (a *App) AutoJoinSavedMeshes(ctx context.Context) {
 			continue
 		}
 		serverID := srv.ID
+		a.bgWG.Add(1)
 		go func() {
-			joinCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+			defer a.bgWG.Done()
+			baseCtx := a.appCtx
+			if ctx != nil {
+				var stopWatch func() bool
+				var cancelBase context.CancelFunc
+				baseCtx, cancelBase = context.WithCancel(a.appCtx)
+				stopWatch = context.AfterFunc(ctx, cancelBase)
+				defer func() {
+					stopWatch()
+					cancelBase()
+				}()
+			}
+			joinCtx, cancel := context.WithTimeout(baseCtx, 25*time.Second)
 			defer cancel()
 			_, _, _ = a.JoinMesh(joinCtx, serverID)
 		}()
@@ -105,39 +172,62 @@ func (a *App) AutoJoinSavedMeshes(ctx context.Context) {
 func (a *App) syncRunningMeshes(ctx context.Context) {
 	statuses := a.Manager.AllStatuses()
 	for serverID, st := range statuses {
-		if !st.Running {
+		if !st.Running || ctx.Err() != nil {
 			continue
 		}
 		srv, err := a.Store.GetServer(serverID)
-		if err != nil || srv.SessionToken == "" {
+		if err != nil || strings.TrimSpace(srv.SessionToken) == "" {
+			lk := a.serverLock(serverID)
+			lk.Lock()
 			_ = a.Manager.Stop(serverID)
+			a.dropHubClient(serverID)
+			lk.Unlock()
 			continue
 		}
-		hc := hub.NewClient(srv.HubURL, srv.SessionToken, srv.HubCertFingerprint)
+		hc := a.getOrCreateHubClient(*srv)
 		prof, err := hc.MeshProfileForDevice(ctx, a.Store.DeviceID(), a.localDeviceHostname(srv.Username))
 		if err != nil {
 			var apiErr *hub.APIError
 			if errors.As(err, &apiErr) && (apiErr.Status == 401 || apiErr.Status == 403) {
 				// Account disabled or session revoked by admin: disconnect immediately
+				lk := a.serverLock(serverID)
+				lk.Lock()
 				_ = a.Manager.Stop(serverID)
 				_, _ = a.Store.UpdateServer(serverID, func(r *store.ServerRecord) error {
 					r.SessionToken = ""
 					return nil
 				})
+				a.dropHubClient(serverID)
+				lk.Unlock()
 			}
 			continue
 		}
-		ipChanged := strings.TrimSpace(prof.AssignedIPv4) != "" && strings.TrimSpace(prof.AssignedIPv4) != strings.TrimSpace(st.VirtualIP)
-		if prof.ConfigRevision > st.ConfigRevision || ipChanged {
-			if prof.AssignedIPv4 != "" && prof.AssignedIPv4 != srv.AssignedIPv4 {
-				_, _ = a.Store.UpdateServer(serverID, func(r *store.ServerRecord) error {
-					r.NetworkName = prof.NetworkName
-					r.AssignedIPv4 = prof.AssignedIPv4
-					return nil
-				})
-				srv.AssignedIPv4 = prof.AssignedIPv4
+		ipChanged := strings.TrimSpace(prof.AssignedIPv4) != strings.TrimSpace(st.VirtualIP)
+		revChanged := prof.ConfigRevision != st.ConfigRevision
+		netChanged := prof.NetworkName != "" && prof.NetworkName != st.NetworkName
+		if revChanged || ipChanged || netChanged {
+			lk := a.serverLock(serverID)
+			lk.Lock()
+			// Re-verify under lock so we never resurrect a mesh stopped/logged-out/deleted mid-request.
+			curSt := a.Manager.Status(serverID)
+			curSrv, curErr := a.Store.GetServer(serverID)
+			if curSt.Running && curErr == nil && strings.TrimSpace(curSrv.SessionToken) != "" && ctx.Err() == nil {
+				if prof.AssignedIPv4 != curSrv.AssignedIPv4 || (prof.NetworkName != "" && prof.NetworkName != curSrv.NetworkName) {
+					_, _ = a.Store.UpdateServer(serverID, func(r *store.ServerRecord) error {
+						if prof.NetworkName != "" {
+							r.NetworkName = prof.NetworkName
+						}
+						r.AssignedIPv4 = prof.AssignedIPv4
+						return nil
+					})
+					if prof.NetworkName != "" {
+						curSrv.NetworkName = prof.NetworkName
+					}
+					curSrv.AssignedIPv4 = prof.AssignedIPv4
+				}
+				_, _ = a.startWithProfile(ctx, *curSrv, prof)
 			}
-			_, _ = a.startWithProfile(ctx, *srv, prof)
+			lk.Unlock()
 		}
 	}
 }
@@ -160,31 +250,45 @@ func parseHubEndpoint(endpoint, host string, port int) (cleanHost string, cleanP
 	if raw == "" {
 		return "", 0, "", errors.New("请填写远程服务器地址")
 	}
-	if port <= 0 {
+	if strings.ContainsAny(raw, " \t\r\n") {
+		return "", 0, "", errors.New("远程服务器地址不能包含空白或换行字符")
+	}
+	if port < 0 || port > 65535 {
+		return "", 0, "", fmt.Errorf("无效的 Hub 端口: %d（有效范围 1-65535）", port)
+	}
+	if port == 0 {
 		port = hub.DefaultHubPort
 	}
-	if strings.HasPrefix(raw, "https://") || strings.HasPrefix(raw, "http://") {
-		scheme, rest, _ := strings.Cut(raw, "://")
-		rest = strings.Split(rest, "/")[0]
-		h, pStr, splitErr := net.SplitHostPort(rest)
-		if splitErr == nil {
-			if p, err := strconv.Atoi(pStr); err == nil && p > 0 {
-				port = p
-			}
-			cleanHost = h
-		} else {
-			cleanHost = strings.Trim(rest, "[]")
+
+	rawForURL := raw
+	if strings.Contains(raw, "://") {
+		low := strings.ToLower(raw)
+		if strings.HasPrefix(low, "http://") {
+			return "", 0, "", errors.New("安全策略限制：Hub 仅允许使用 https:// 协议，禁止明文 http://")
 		}
-		hubURL = fmt.Sprintf("%s://%s", strings.ToLower(scheme), net.JoinHostPort(cleanHost, strconv.Itoa(port)))
-		return cleanHost, port, hubURL, nil
-	}
-	if h, pStr, splitErr := net.SplitHostPort(raw); splitErr == nil {
-		if p, err := strconv.Atoi(pStr); err == nil && p > 0 {
-			port = p
+		if !strings.HasPrefix(low, "https://") {
+			return "", 0, "", errors.New("仅支持 https:// 协议或主机地址")
 		}
-		cleanHost = h
 	} else {
-		cleanHost = strings.Trim(raw, "[]")
+		rawForURL = "https://" + raw
+	}
+	u, parseErr := url.Parse(rawForURL)
+	if parseErr != nil || u.Host == "" {
+		return "", 0, "", fmt.Errorf("无效的远程服务器地址: %q", raw)
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", 0, "", errors.New("远程服务器地址不能包含凭据、查询参数或片段")
+	}
+	cleanHost = strings.TrimSpace(u.Hostname())
+	if cleanHost == "" || strings.ContainsAny(cleanHost, "/\\@#? ") {
+		return "", 0, "", fmt.Errorf("无效的远程服务器主机名: %q", raw)
+	}
+	if pStr := u.Port(); pStr != "" {
+		p, pErr := strconv.Atoi(pStr)
+		if pErr != nil || p < 1 || p > 65535 {
+			return "", 0, "", fmt.Errorf("无效的 Hub 端口: %q（有效范围 1-65535）", pStr)
+		}
+		port = p
 	}
 	hubURL = fmt.Sprintf("https://%s", net.JoinHostPort(cleanHost, strconv.Itoa(port)))
 	return cleanHost, port, hubURL, nil
@@ -204,18 +308,22 @@ func (a *App) LoginServer(ctx context.Context, req LoginRequest) (store.PublicSe
 
 	// If already recorded locally with a pinned fingerprint, enforce it unless explicitly overridden
 	expectedFP := hub.NormalizeFingerprint(req.Fingerprint)
-	if expectedFP == "" {
-		if list, err := a.Store.ListServers(); err == nil {
-			for _, item := range list {
-				if strings.EqualFold(item.Host, host) && item.HubPort == port && item.HubCertFingerprint != "" {
+	var prevServer *store.ServerRecord
+	if list, err := a.Store.ListServers(); err == nil {
+		for _, item := range list {
+			if strings.EqualFold(item.Host, host) && item.HubPort == port {
+				cp := item
+				prevServer = &cp
+				if expectedFP == "" && item.HubCertFingerprint != "" {
 					expectedFP = item.HubCertFingerprint
-					break
 				}
+				break
 			}
 		}
 	}
 
 	hc := hub.NewClient(hubURL, "", expectedFP)
+	defer hc.Close()
 	authRes, err := hc.Login(ctx, username, req.Password)
 	if err != nil {
 		return store.PublicServer{}, hub.MeshProfile{}, err
@@ -225,10 +333,8 @@ func (a *App) LoginServer(ctx context.Context, req LoginRequest) (store.PublicSe
 		fp = hc.ObservedFingerprint()
 	}
 
+	// Pass empty Name when not explicitly provided so UpsertServer preserves any existing custom alias.
 	name := strings.TrimSpace(req.Name)
-	if name == "" {
-		name = host
-	}
 	defaultSocks5 := ""
 	if authRes.Profile.DefaultClientNoTun {
 		defaultSocks5 = "socks5://127.0.0.1:10880"
@@ -253,29 +359,52 @@ func (a *App) LoginServer(ctx context.Context, req LoginRequest) (store.PublicSe
 	if err != nil {
 		return store.PublicServer{}, hub.MeshProfile{}, err
 	}
+	// If switching accounts on the same Hub endpoint, stop the previous user's mesh runner.
+	if prevServer != nil && prevServer.ID == saved.ID && !strings.EqualFold(prevServer.Username, authRes.User.Username) {
+		_ = a.Manager.Stop(saved.ID)
+	}
+	a.dropHubClient(saved.ID)
 	return saved.Public(), authRes.Profile, nil
 }
 
 func (a *App) LogoutServer(ctx context.Context, serverID string) error {
-	_ = a.Manager.Stop(serverID)
 	srv, err := a.Store.GetServer(serverID)
 	if err != nil {
 		return err
 	}
-	if srv.SessionToken != "" {
-		hc := hub.NewClient(srv.HubURL, srv.SessionToken, srv.HubCertFingerprint)
+	lk := a.serverLock(srv.ID)
+	lk.Lock()
+	defer lk.Unlock()
+
+	_ = a.Manager.Stop(srv.ID)
+	if strings.TrimSpace(srv.SessionToken) != "" {
+		hc := a.getOrCreateHubClient(*srv)
 		_ = hc.Logout(ctx)
 	}
 	_, err = a.Store.UpdateServer(srv.ID, func(r *store.ServerRecord) error {
 		r.SessionToken = ""
 		return nil
 	})
+	// Drop cached client AFTER clearing SessionToken in Store to prevent TOCTOU repopulation.
+	a.dropHubClient(srv.ID)
 	return err
 }
 
 func (a *App) DeleteServer(serverID string) error {
-	_ = a.Manager.Stop(serverID)
-	return a.Store.DeleteServer(serverID)
+	srv, err := a.Store.GetServer(serverID)
+	if err != nil {
+		a.dropHubClient(serverID)
+		return err
+	}
+	lk := a.serverLock(srv.ID)
+	lk.Lock()
+	defer lk.Unlock()
+
+	_ = a.Manager.Stop(srv.ID)
+	delErr := a.Store.DeleteServer(srv.ID)
+	// Drop cached client AFTER deleting from Store to prevent TOCTOU repopulation.
+	a.dropHubClient(srv.ID)
+	return delErr
 }
 
 func (a *App) ListServers() ([]map[string]any, error) {
@@ -301,19 +430,50 @@ func (a *App) JoinMesh(ctx context.Context, serverID string) (easytier.RunnerSta
 	if err != nil {
 		return easytier.RunnerStatus{}, hub.MeshProfile{}, err
 	}
+	lk := a.serverLock(srv.ID)
+	lk.Lock()
+	defer lk.Unlock()
+
 	prof, err := hc.MeshProfileForDevice(ctx, a.Store.DeviceID(), a.localDeviceHostname(srv.Username))
 	if err != nil {
 		return easytier.RunnerStatus{}, hub.MeshProfile{}, fmt.Errorf("从远程 Hub 拉取内网配置失败: %w", err)
 	}
-	_, _ = a.Store.UpdateServer(srv.ID, func(r *store.ServerRecord) error {
+	updated, updErr := a.Store.UpdateServer(srv.ID, func(r *store.ServerRecord) error {
 		r.NetworkName = prof.NetworkName
 		r.AssignedIPv4 = prof.AssignedIPv4
 		r.AutoJoin = true
 		return nil
 	})
+	if updErr == nil {
+		srv = updated
+	} else {
+		srv.NetworkName = prof.NetworkName
+		srv.AssignedIPv4 = prof.AssignedIPv4
+	}
+
+	st, err := a.startWithProfile(ctx, srv, prof)
+	return st, prof, err
+}
+
+// JoinMeshWithOptions joins the mesh with an optional ephemeral no-tun override (does not overwrite saved LocalNoTun).
+func (a *App) JoinMeshWithOptions(ctx context.Context, serverID string, ephemeralNoTun bool) (easytier.RunnerStatus, hub.MeshProfile, error) {
+	srv, hc, err := a.hubClientFor(serverID)
+	if err != nil {
+		return easytier.RunnerStatus{}, hub.MeshProfile{}, err
+	}
+	lk := a.serverLock(srv.ID)
+	lk.Lock()
+	defer lk.Unlock()
+
+	prof, err := hc.MeshProfileForDevice(ctx, a.Store.DeviceID(), a.localDeviceHostname(srv.Username))
+	if err != nil {
+		return easytier.RunnerStatus{}, hub.MeshProfile{}, fmt.Errorf("从远程 Hub 拉取内网配置失败: %w", err)
+	}
 	srv.NetworkName = prof.NetworkName
 	srv.AssignedIPv4 = prof.AssignedIPv4
-
+	if ephemeralNoTun {
+		srv.LocalNoTun = true
+	}
 	st, err := a.startWithProfile(ctx, srv, prof)
 	return st, prof, err
 }
@@ -366,11 +526,31 @@ func (a *App) startWithProfile(ctx context.Context, srv store.ServerRecord, prof
 }
 
 func (a *App) LeaveMesh(serverID string) error {
-	_, _ = a.Store.UpdateServer(serverID, func(r *store.ServerRecord) error {
+	targetID := serverID
+	if srv, err := a.Store.GetServer(serverID); err == nil {
+		targetID = srv.ID
+	}
+	lk := a.serverLock(targetID)
+	lk.Lock()
+	defer lk.Unlock()
+
+	_, _ = a.Store.UpdateServer(targetID, func(r *store.ServerRecord) error {
 		r.AutoJoin = false
 		return nil
 	})
-	return a.Manager.Stop(serverID)
+	return a.Manager.Stop(targetID)
+}
+
+// StopMesh stops a running local runner without modifying saved AutoJoin preferences.
+func (a *App) StopMesh(serverID string) error {
+	targetID := serverID
+	if srv, err := a.Store.GetServer(serverID); err == nil {
+		targetID = srv.ID
+	}
+	lk := a.serverLock(targetID)
+	lk.Lock()
+	defer lk.Unlock()
+	return a.Manager.Stop(targetID)
 }
 
 func (a *App) ListLeases(ctx context.Context, serverID string) (hub.LeaseListResult, error) {
@@ -382,7 +562,7 @@ func (a *App) ListLeases(ctx context.Context, serverID string) (hub.LeaseListRes
 }
 
 func (a *App) UpdateLease(ctx context.Context, serverID, deviceID, ipv4 string, host *int) (hub.DeviceLease, bool, error) {
-	_, hc, err := a.hubClientFor(serverID)
+	srv, hc, err := a.hubClientFor(serverID)
 	if err != nil {
 		return hub.DeviceLease{}, false, err
 	}
@@ -391,14 +571,15 @@ func (a *App) UpdateLease(ctx context.Context, serverID, deviceID, ipv4 string, 
 		return hub.DeviceLease{}, false, err
 	}
 	reloaded := false
-	isLocal := lease.DeviceID == a.Store.DeviceID() || strings.HasSuffix(lease.DeviceKey, ":"+a.Store.DeviceID())
+	isLocal := strings.EqualFold(lease.Username, srv.Username) &&
+		(lease.DeviceID == a.Store.DeviceID() || strings.HasSuffix(lease.DeviceKey, ":"+a.Store.DeviceID()))
 	if isLocal {
-		_, _ = a.Store.UpdateServer(serverID, func(r *store.ServerRecord) error {
+		_, _ = a.Store.UpdateServer(srv.ID, func(r *store.ServerRecord) error {
 			r.AssignedIPv4 = lease.IPv4
 			return nil
 		})
-		if st := a.Manager.Status(serverID); st.Running {
-			if _, _, jErr := a.JoinMesh(ctx, serverID); jErr == nil {
+		if st := a.Manager.Status(srv.ID); st.Running {
+			if _, _, jErr := a.JoinMesh(ctx, srv.ID); jErr == nil {
 				reloaded = true
 			}
 		}
@@ -407,11 +588,25 @@ func (a *App) UpdateLease(ctx context.Context, serverID, deviceID, ipv4 string, 
 }
 
 func (a *App) DeleteLease(ctx context.Context, serverID, deviceID string) error {
-	_, hc, err := a.hubClientFor(serverID)
+	srv, hc, err := a.hubClientFor(serverID)
 	if err != nil {
 		return err
 	}
-	return hc.DeleteLease(ctx, deviceID)
+	if err := hc.DeleteLease(ctx, deviceID); err != nil {
+		return err
+	}
+	cleanTarget := strings.TrimSpace(deviceID)
+	isLocal := cleanTarget == a.Store.DeviceID() || strings.HasSuffix(cleanTarget, ":"+a.Store.DeviceID())
+	if isLocal {
+		_, _ = a.Store.UpdateServer(srv.ID, func(r *store.ServerRecord) error {
+			r.AssignedIPv4 = ""
+			return nil
+		})
+		if st := a.Manager.Status(srv.ID); st.Running {
+			_, _, _ = a.JoinMesh(ctx, srv.ID)
+		}
+	}
+	return nil
 }
 
 type LocalMeshPrefs struct {
@@ -425,11 +620,29 @@ type LocalMeshPrefs struct {
 }
 
 func (a *App) UpdateLocalMeshPrefs(serverID string, prefs LocalMeshPrefs) (store.PublicServer, error) {
-	for _, c := range prefs.LocalProxyCIDRs {
-		if strings.TrimSpace(c) != "" {
+	var cleanCIDRs []string
+	if prefs.LocalProxyCIDRs != nil {
+		cleanCIDRs = make([]string, 0, len(prefs.LocalProxyCIDRs))
+		for _, c := range prefs.LocalProxyCIDRs {
+			c = strings.TrimSpace(c)
+			if c == "" {
+				continue
+			}
 			if err := easytier.ValidateCIDR(c); err != nil {
 				return store.PublicServer{}, err
 			}
+			cleanCIDRs = append(cleanCIDRs, c)
+		}
+	}
+	var cleanForwards []easytier.PortForward
+	if prefs.LocalPortForwards != nil {
+		cleanForwards = make([]easytier.PortForward, 0, len(prefs.LocalPortForwards))
+		for _, pf := range prefs.LocalPortForwards {
+			normPF, err := easytier.ValidatePortForward(pf)
+			if err != nil {
+				return store.PublicServer{}, err
+			}
+			cleanForwards = append(cleanForwards, normPF)
 		}
 	}
 	var normalizedSocks5 *string
@@ -440,7 +653,11 @@ func (a *App) UpdateLocalMeshPrefs(serverID string, prefs LocalMeshPrefs) (store
 		}
 		normalizedSocks5 = &norm
 	}
-	saved, err := a.Store.UpdateServer(serverID, func(r *store.ServerRecord) error {
+	targetID := serverID
+	if srv, err := a.Store.GetServer(serverID); err == nil {
+		targetID = srv.ID
+	}
+	saved, err := a.Store.UpdateServer(targetID, func(r *store.ServerRecord) error {
 		if prefs.LocalNoTun != nil {
 			r.LocalNoTun = *prefs.LocalNoTun
 		}
@@ -455,10 +672,10 @@ func (a *App) UpdateLocalMeshPrefs(serverID string, prefs LocalMeshPrefs) (store
 			r.LocalAutoRestoreForwards = &v
 		}
 		if prefs.LocalProxyCIDRs != nil {
-			r.LocalProxyCIDRs = prefs.LocalProxyCIDRs
+			r.LocalProxyCIDRs = cleanCIDRs
 		}
 		if prefs.LocalPortForwards != nil {
-			r.LocalPortForwards = prefs.LocalPortForwards
+			r.LocalPortForwards = cleanForwards
 		}
 		if prefs.AutoJoin != nil {
 			r.AutoJoin = *prefs.AutoJoin
@@ -483,7 +700,7 @@ func (a *App) InspectSSHKey(key, passphrase string) (sshx.KeyInfo, error) {
 func (a *App) DeployRemote(ctx context.Context, req deploy.DeployRequest) (*deploy.DeployResult, *store.PublicServer, error) {
 	res, err := deploy.DeployRemote(ctx, a.Store, req, nil)
 	if err != nil {
-		return nil, nil, err
+		return res, nil, err
 	}
 	// If initial admin was created over SSH during deploy, auto-login via HTTPS so UI is immediately ready
 	if res.AdminUser != nil && req.AdminPass != "" {
@@ -496,6 +713,8 @@ func (a *App) DeployRemote(ctx context.Context, req deploy.DeployRequest) (*depl
 			Password:    req.AdminPass,
 		}); loginErr == nil {
 			return res, &pub, nil
+		} else {
+			res.Logs = append(res.Logs, fmt.Sprintf("警告: 管理员注册成功，但自动 HTTPS 登录失败（请检查安全组端口 %d 后手动登录）: %v", res.HubPort, loginErr))
 		}
 	}
 	return res, nil, nil
@@ -516,6 +735,8 @@ func (a *App) RegisterAdminViaSSH(ctx context.Context, req deploy.SSHRegisterReq
 			Password:    req.Password,
 		}); loginErr == nil {
 			return res, &pub, nil
+		} else {
+			res.AutoLoginError = loginErr.Error()
 		}
 	}
 	return res, nil, nil
@@ -535,9 +756,78 @@ func (a *App) hubClientFor(serverID string) (store.ServerRecord, *hub.Client, er
 		return store.ServerRecord{}, nil, err
 	}
 	if strings.TrimSpace(srv.SessionToken) == "" {
+		a.dropHubClient(srv.ID)
 		return *srv, nil, errors.New("当前服务器未登录，请先使用独立账号登录")
 	}
-	return *srv, hub.NewClient(srv.HubURL, srv.SessionToken, srv.HubCertFingerprint), nil
+	return *srv, a.getOrCreateHubClient(*srv), nil
+}
+
+func (a *App) getOrCreateHubClient(srv store.ServerRecord) *hub.Client {
+	hubURL := strings.TrimRight(strings.TrimSpace(srv.HubURL), "/")
+	token := strings.TrimSpace(srv.SessionToken)
+	fp := hub.NormalizeFingerprint(srv.HubCertFingerprint)
+
+	a.hubClientsMu.Lock()
+	if a.closed {
+		a.hubClientsMu.Unlock()
+		return hub.NewClient(hubURL, token, fp)
+	}
+	if a.hubClients == nil {
+		a.hubClients = make(map[string]*cachedHubClient)
+	}
+	if existing, ok := a.hubClients[srv.ID]; ok {
+		if existing.hubURL == hubURL && existing.token == token && existing.fingerprint == fp {
+			c := existing.client
+			a.hubClientsMu.Unlock()
+			return c
+		}
+		old := existing.client
+		fresh := hub.NewClient(hubURL, token, fp)
+		a.hubClients[srv.ID] = &cachedHubClient{
+			hubURL:      hubURL,
+			token:       token,
+			fingerprint: fp,
+			client:      fresh,
+		}
+		a.hubClientsMu.Unlock()
+		old.Close()
+		return fresh
+	}
+	fresh := hub.NewClient(hubURL, token, fp)
+	a.hubClients[srv.ID] = &cachedHubClient{
+		hubURL:      hubURL,
+		token:       token,
+		fingerprint: fp,
+		client:      fresh,
+	}
+	a.hubClientsMu.Unlock()
+	return fresh
+}
+
+func (a *App) dropHubClient(serverID string) {
+	a.hubClientsMu.Lock()
+	var old *hub.Client
+	if existing, ok := a.hubClients[serverID]; ok {
+		old = existing.client
+		delete(a.hubClients, serverID)
+	}
+	a.hubClientsMu.Unlock()
+	if old != nil {
+		old.Close()
+	}
+}
+
+func (a *App) closeHubClients() {
+	a.hubClientsMu.Lock()
+	clients := make([]*hub.Client, 0, len(a.hubClients))
+	for id, entry := range a.hubClients {
+		clients = append(clients, entry.client)
+		delete(a.hubClients, id)
+	}
+	a.hubClientsMu.Unlock()
+	for _, c := range clients {
+		c.Close()
+	}
 }
 
 func sanitizeNodeLabel(s string) string {

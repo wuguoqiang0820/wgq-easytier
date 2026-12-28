@@ -117,6 +117,24 @@ func detectFallbackPhysicalIPv4() (PhysicalRouteInfo, error) {
 	if err != nil {
 		return PhysicalRouteInfo{}, err
 	}
+	// Prefer the OS-selected egress interface via a non-transmitting UDP route probe,
+	// as long as the chosen local IP belongs to a non-virtual, non-P2P physical adapter.
+	if probeConn, err := net.DialTimeout("udp4", "223.5.5.5:53", 500*time.Millisecond); err == nil {
+		localAddr, ok := probeConn.LocalAddr().(*net.UDPAddr)
+		_ = probeConn.Close()
+		if ok && localAddr != nil && isUsablePhysicalIPv4(localAddr.IP) {
+			probeIP := localAddr.IP.To4()
+			for i := range ifaces {
+				ifi := &ifaces[i]
+				if isVirtualInterfaceName(ifi.Name) {
+					continue
+				}
+				if ip := pickPhysicalIPv4FromIface(ifi); ip != nil && ip.Equal(probeIP) {
+					return PhysicalRouteInfo{IP: ip, Interface: ifi.Name}, nil
+				}
+			}
+		}
+	}
 	for i := range ifaces {
 		ifi := &ifaces[i]
 		if isVirtualInterfaceName(ifi.Name) {
@@ -172,6 +190,8 @@ func isVirtualInterfaceName(name string) bool {
 	for _, p := range []string{
 		"lo", "tun", "tap", "utun", "wg", "tailscale", "zt",
 		"docker", "br-", "veth", "virbr", "cni", "flannel", "kube",
+		"vmnet", "vboxnet", "vethernet", "vmware", "virtualbox",
+		"bridge", "podman", "lxcbr", "incusbr", "dummy",
 		"mihomo", "clash", "sing", "meta", "nekoray", "v2ray", "xray",
 		"easytier", "et_", "___",
 	} {
@@ -387,6 +407,10 @@ func (g *BypassGroup) addPeer(rawURI string) (string, bool, error) {
 		if ip.IsLoopback() || isFakeIPv4(ip) {
 			return rawURI, false, nil
 		}
+	} else if scheme == "ws" {
+		// Rewriting ws://hostname:port to 127.0.0.1:<port> would alter the HTTP Host header
+		// required by domain-based WebSocket reverse proxies; keep hostname WS peers direct.
+		return rawURI, false, nil
 	}
 	targetAddr := net.JoinHostPort(host, portStr)
 
@@ -505,36 +529,74 @@ func (g *BypassGroup) pipeTCP(clientConn net.Conn, targetAddr string, m *bypassM
 		}
 		done <- struct{}{}
 	}()
-	select {
-	case <-done:
-	case <-g.ctx.Done():
+	remaining := 2
+	for remaining > 0 {
+		select {
+		case <-done:
+			remaining--
+		case <-g.ctx.Done():
+			_ = clientConn.Close()
+			_ = upConn.Close()
+			for remaining > 0 {
+				<-done
+				remaining--
+			}
+			return
+		}
 	}
 }
+
+const maxUDPBypassSessions = 256
 
 type udpBypassSession struct {
 	upConn   *net.UDPConn
+	srcIP    net.IP
 	lastSeen time.Time
 }
 
-func (g *BypassGroup) dialBypassUDP(targetAddr string) (*net.UDPConn, error) {
-	remoteAddr, err := net.ResolveUDPAddr("udp4", targetAddr)
+func (g *BypassGroup) dialBypassUDP(ctx context.Context, targetAddr string) (*net.UDPConn, net.IP, error) {
+	host, portStr, err := net.SplitHostPort(targetAddr)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return nil, nil, fmt.Errorf("无效 UDP 端口: %s", portStr)
+	}
+	var ip4 net.IP
+	if parsed := net.ParseIP(host); parsed != nil {
+		ip4 = parsed.To4()
+	} else {
+		resolveCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		ips, lerr := net.DefaultResolver.LookupIP(resolveCtx, "ip4", host)
+		cancel()
+		if lerr != nil || len(ips) == 0 {
+			if lerr != nil {
+				return nil, nil, lerr
+			}
+			return nil, nil, fmt.Errorf("未解析到 IPv4 地址: %s", host)
+		}
+		ip4 = ips[0].To4()
+	}
+	if ip4 == nil {
+		return nil, nil, fmt.Errorf("仅支持 IPv4 UDP 绕过目标: %s", targetAddr)
+	}
+	remoteAddr := &net.UDPAddr{IP: ip4, Port: port}
 	if isFakeIPv4(remoteAddr.IP) {
-		return net.DialUDP("udp4", nil, remoteAddr)
+		c, err := net.DialUDP("udp4", nil, remoteAddr)
+		return c, nil, err
 	}
 	srcIP := g.currentSourceIP()
 	conn, err := net.DialUDP("udp4", &net.UDPAddr{IP: srcIP, Port: 0}, remoteAddr)
 	if err == nil {
-		return conn, nil
+		return conn, srcIP, nil
 	}
 	if newIP := g.refreshRoute(); newIP != nil && !newIP.Equal(srcIP) {
 		if conn2, err2 := net.DialUDP("udp4", &net.UDPAddr{IP: newIP, Port: 0}, remoteAddr); err2 == nil {
-			return conn2, nil
+			return conn2, newIP, nil
 		}
 	}
-	return nil, err
+	return nil, nil, err
 }
 
 func (g *BypassGroup) startUDPForwarder(scheme, targetAddr string) (string, error) {
@@ -547,6 +609,18 @@ func (g *BypassGroup) startUDPForwarder(scheme, targetAddr string) (string, erro
 
 	var mu sync.Mutex
 	sessions := make(map[string]*udpBypassSession)
+	closed := false
+
+	closeAllSessions := func() {
+		mu.Lock()
+		closed = true
+		for k, s := range sessions {
+			_ = s.upConn.Close()
+			delete(sessions, k)
+		}
+		m.activeConns.Store(0)
+		mu.Unlock()
+	}
 
 	// Idle UDP session sweeper
 	go func() {
@@ -555,19 +629,15 @@ func (g *BypassGroup) startUDPForwarder(scheme, targetAddr string) (string, erro
 		for {
 			select {
 			case <-g.ctx.Done():
-				mu.Lock()
-				for k, s := range sessions {
-					_ = s.upConn.Close()
-					delete(sessions, k)
-				}
-				m.activeConns.Store(0)
-				mu.Unlock()
+				closeAllSessions()
 				return
 			case <-ticker.C:
 				cutoff := time.Now().Add(-120 * time.Second)
+				curSrc := g.currentSourceIP()
 				mu.Lock()
 				for k, s := range sessions {
-					if s.lastSeen.Before(cutoff) {
+					staleSrc := s.srcIP != nil && curSrc != nil && !s.srcIP.Equal(curSrc)
+					if s.lastSeen.Before(cutoff) || staleSrc {
 						_ = s.upConn.Close()
 						delete(sessions, k)
 					}
@@ -579,6 +649,7 @@ func (g *BypassGroup) startUDPForwarder(scheme, targetAddr string) (string, erro
 	}()
 
 	go func() {
+		defer closeAllSessions()
 		buf := make([]byte, 64*1024)
 		for {
 			n, clientAddr, err := pc.ReadFromUDP(buf)
@@ -586,49 +657,94 @@ func (g *BypassGroup) startUDPForwarder(scheme, targetAddr string) (string, erro
 				return
 			}
 			key := clientAddr.String()
+			curSrc := g.currentSourceIP()
+
 			mu.Lock()
+			if closed {
+				mu.Unlock()
+				return
+			}
 			sess, ok := sessions[key]
-			if !ok {
-				upConn, dialErr := g.dialBypassUDP(targetAddr)
-				if dialErr != nil {
+			if ok && sess.srcIP != nil && curSrc != nil && !sess.srcIP.Equal(curSrc) {
+				_ = sess.upConn.Close()
+				delete(sessions, key)
+				m.activeConns.Store(int64(len(sessions)))
+				ok = false
+				sess = nil
+			}
+			var up *net.UDPConn
+			if ok {
+				sess.lastSeen = time.Now()
+				up = sess.upConn
+				mu.Unlock()
+			} else {
+				if len(sessions) >= maxUDPBypassSessions {
 					mu.Unlock()
 					continue
 				}
-				sess = &udpBypassSession{upConn: upConn, lastSeen: time.Now()}
-				sessions[key] = sess
-				m.activeConns.Store(int64(len(sessions)))
-				go func(cAddr *net.UDPAddr, cKey string, up *net.UDPConn) {
-					rbuf := make([]byte, 64*1024)
-					for {
-						rn, rerr := up.Read(rbuf)
-						if rerr != nil {
+				mu.Unlock()
+
+				upConn, boundIP, dialErr := g.dialBypassUDP(g.ctx, targetAddr)
+				if dialErr != nil {
+					continue
+				}
+				mu.Lock()
+				if closed {
+					mu.Unlock()
+					_ = upConn.Close()
+					return
+				}
+				if existing, exists := sessions[key]; exists {
+					existing.lastSeen = time.Now()
+					up = existing.upConn
+					mu.Unlock()
+					_ = upConn.Close()
+				} else {
+					sess = &udpBypassSession{upConn: upConn, srcIP: boundIP, lastSeen: time.Now()}
+					sessions[key] = sess
+					m.activeConns.Store(int64(len(sessions)))
+					up = upConn
+					mu.Unlock()
+
+					go func(cAddr *net.UDPAddr, cKey string, uConn *net.UDPConn) {
+						rbuf := make([]byte, 64*1024)
+						for {
+							rn, rerr := uConn.Read(rbuf)
+							if rerr != nil {
+								mu.Lock()
+								if cur, exists := sessions[cKey]; exists && cur.upConn == uConn {
+									delete(sessions, cKey)
+									m.activeConns.Store(int64(len(sessions)))
+								}
+								mu.Unlock()
+								_ = uConn.Close()
+								return
+							}
 							mu.Lock()
-							if cur, exists := sessions[cKey]; exists && cur.upConn == up {
-								delete(sessions, cKey)
-								m.activeConns.Store(int64(len(sessions)))
+							if cur, exists := sessions[cKey]; exists && cur.upConn == uConn {
+								cur.lastSeen = time.Now()
 							}
 							mu.Unlock()
-							_ = up.Close()
-							return
+							if wn, werr := pc.WriteToUDP(rbuf[:rn], cAddr); werr == nil && wn > 0 {
+								m.rxBytes.Add(int64(wn))
+							}
 						}
-						mu.Lock()
-						if cur, exists := sessions[cKey]; exists && cur.upConn == up {
-							cur.lastSeen = time.Now()
-						}
-						mu.Unlock()
-						if wn, werr := pc.WriteToUDP(rbuf[:rn], cAddr); werr == nil && wn > 0 {
-							m.rxBytes.Add(int64(wn))
-						}
-					}
-				}(clientAddr, key, upConn)
-			} else {
-				sess.lastSeen = time.Now()
+					}(clientAddr, key, upConn)
+				}
 			}
-			up := sess.upConn
-			mu.Unlock()
 
 			if wn, werr := up.Write(buf[:n]); werr == nil && wn > 0 {
 				m.txBytes.Add(int64(wn))
+			} else if werr != nil {
+				// Evict broken UDP socket (e.g. after Wi-Fi/NIC IP change) so next packet re-dials.
+				mu.Lock()
+				if cur, exists := sessions[key]; exists && cur.upConn == up {
+					delete(sessions, key)
+					m.activeConns.Store(int64(len(sessions)))
+				}
+				mu.Unlock()
+				_ = up.Close()
+				_ = g.refreshRoute()
 			}
 		}
 	}()

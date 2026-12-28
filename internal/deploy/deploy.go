@@ -6,13 +6,16 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -24,15 +27,38 @@ import (
 	"wgq-easytier/internal/store"
 )
 
+var safeInstallDirRe = regexp.MustCompile(`^[a-zA-Z0-9/_.-]+$`)
+
+// ValidateRemoteInstallDir validates and normalizes a remote POSIX install directory
+// to prevent systemd unit injection, shell breakage, and unsafe path operations.
+func ValidateRemoteInstallDir(raw string) (string, error) {
+	dir := strings.TrimSpace(raw)
+	if dir == "" {
+		dir = hub.DefaultInstallDir
+	}
+	if !strings.HasPrefix(dir, "/") {
+		return "", fmt.Errorf("安装目录必须为绝对路径（以 / 开头）: %q", raw)
+	}
+	if strings.ContainsAny(dir, "\r\n\t %\"'`;$&|<>\\") || strings.Contains(dir, "..") || !safeInstallDirRe.MatchString(dir) {
+		return "", fmt.Errorf("安装目录包含非法字符（仅允许字母/数字/下划线/横线/点/斜杠）: %q", raw)
+	}
+	cleaned := path.Clean(dir)
+	if cleaned == "/" || cleaned == "." || strings.Count(cleaned, "/") < 2 {
+		return "", fmt.Errorf("安装目录层级过浅（至少需二级子目录，如 /opt/wgq-easytier）: %q", cleaned)
+	}
+	return cleaned, nil
+}
+
 type SSHParams struct {
-	Host         string `json:"host"`
-	SSHPort      int    `json:"sshPort"`
-	SSHUser      string `json:"sshUser"`
-	SSHPassword  string `json:"sshPassword,omitempty"`
-	SSHKey       string `json:"sshKey,omitempty"`
-	SSHKeyPass   string `json:"sshKeyPass,omitempty"`
-	SudoPassword string `json:"sudoPassword,omitempty"`
-	SSHInsecure  bool   `json:"sshInsecure,omitempty"`
+	Host          string `json:"host"`
+	SSHPort       int    `json:"sshPort"`
+	SSHUser       string `json:"sshUser"`
+	SSHPassword   string `json:"sshPassword,omitempty"`
+	SSHKey        string `json:"sshKey,omitempty"`
+	SSHKeyPass    string `json:"sshKeyPass,omitempty"`
+	SudoPassword  string `json:"sudoPassword,omitempty"`
+	SSHInsecure   bool   `json:"sshInsecure,omitempty"`
+	UseLocalAgent bool   `json:"useLocalAgent,omitempty"`
 }
 
 func (p *SSHParams) normalize() error {
@@ -43,10 +69,14 @@ func (p *SSHParams) normalize() error {
 	if strings.ContainsAny(p.Host, " \t\r\n;\"'`$|&<>") {
 		return errors.New("服务器地址包含非法字符")
 	}
-	if p.SSHPort <= 0 {
+	if p.SSHPort == 0 {
 		p.SSHPort = 22
 	}
-	if strings.TrimSpace(p.SSHUser) == "" {
+	if p.SSHPort < 1 || p.SSHPort > 65535 {
+		return fmt.Errorf("无效的 SSH 端口: %d（有效范围 1-65535）", p.SSHPort)
+	}
+	p.SSHUser = strings.TrimSpace(p.SSHUser)
+	if p.SSHUser == "" {
 		p.SSHUser = "root"
 	}
 	if p.SudoPassword == "" && p.SSHPassword != "" {
@@ -64,14 +94,15 @@ func dialSSH(ctx context.Context, st *store.Store, p SSHParams) (*sshx.Client, e
 		kh = st.KnownHostsPath()
 	}
 	return sshx.Dial(ctx, sshx.Target{
-		Host:           p.Host,
-		Port:           p.SSHPort,
-		User:           p.SSHUser,
-		Password:       p.SSHPassword,
-		PrivateKey:     p.SSHKey,
-		KeyPassphrase:  p.SSHKeyPass,
-		Insecure:       p.SSHInsecure,
-		KnownHostsPath: kh,
+		Host:            p.Host,
+		Port:            p.SSHPort,
+		User:            p.SSHUser,
+		Password:        p.SSHPassword,
+		PrivateKey:      p.SSHKey,
+		KeyPassphrase:   p.SSHKeyPass,
+		Insecure:        p.SSHInsecure,
+		AllowLocalAgent: p.UseLocalAgent,
+		KnownHostsPath:  kh,
 	})
 }
 
@@ -132,9 +163,11 @@ func ScanRemote(ctx context.Context, st *store.Store, p SSHParams, installDir st
 }
 
 func scanConnected(ctx context.Context, sshc *sshx.Client, host, installDir string, hubPort, relayPort, wsPort int) (*ScanResult, error) {
-	if installDir == "" {
-		installDir = hub.DefaultInstallDir
+	cleanDir, err := ValidateRemoteInstallDir(installDir)
+	if err != nil {
+		return nil, err
 	}
+	installDir = cleanDir
 	if hubPort <= 0 {
 		hubPort = hub.DefaultHubPort
 	}
@@ -143,6 +176,11 @@ func scanConnected(ctx context.Context, sshc *sshx.Client, host, installDir stri
 	}
 	if wsPort <= 0 {
 		wsPort = 11011
+	}
+	for label, p := range map[string]int{"Hub 端口": hubPort, "中继端口": relayPort, "WS 端口": wsPort} {
+		if p < 1 || p > 65535 {
+			return nil, fmt.Errorf("无效的 %s: %d（有效范围 1-65535）", label, p)
+		}
 	}
 
 	script := fmt.Sprintf(`
@@ -167,9 +205,12 @@ echo "HAS_CORE=${HAS_CORE}"
 echo "PORTS=${PORTS}"
 `, sshx.ShellQuote(installDir), sshx.ShellQuote(installDir), hubPort, relayPort, wsPort)
 
-	res, err := sshc.Run(ctx, "bash -lc "+sshx.ShellQuote(script))
+	res, err := sshc.Run(ctx, "LC_ALL=C bash -c "+sshx.ShellQuote(script))
 	if err != nil {
 		return nil, fmt.Errorf("探查目标服务器失败: %w", err)
+	}
+	if !res.OK() {
+		return nil, fmt.Errorf("探查脚本执行失败 (exit=%d): %s", res.ExitCode, res.Output())
 	}
 	kv := parseKV(res.Stdout)
 	out := &ScanResult{
@@ -216,32 +257,70 @@ func DeployRemote(ctx context.Context, st *store.Store, req DeployRequest, logFn
 	if err := req.SSHParams.normalize(); err != nil {
 		return nil, err
 	}
-	if req.InstallDir == "" {
-		req.InstallDir = hub.DefaultInstallDir
+	cleanDir, err := ValidateRemoteInstallDir(req.InstallDir)
+	if err != nil {
+		return nil, err
 	}
-	if req.HubPort <= 0 {
+	req.InstallDir = cleanDir
+	if req.HubPort == 0 {
 		req.HubPort = hub.DefaultHubPort
 	}
-	if req.RelayPort <= 0 {
+	if req.RelayPort == 0 {
 		req.RelayPort = 11010
 	}
-	if req.WSPort <= 0 {
+	if req.WSPort == 0 {
 		req.WSPort = 11011
 	}
+	for label, p := range map[string]int{"Hub 端口": req.HubPort, "中继端口": req.RelayPort, "WS 端口": req.WSPort} {
+		if p < 1 || p > 65535 {
+			return nil, fmt.Errorf("无效的 %s: %d（有效范围 1-65535）", label, p)
+		}
+	}
+	if req.HubPort == req.RelayPort || req.HubPort == req.WSPort || req.RelayPort == req.WSPort {
+		return nil, fmt.Errorf("Hub 端口 (%d)、中继端口 (%d) 与 WS 端口 (%d) 不能冲突", req.HubPort, req.RelayPort, req.WSPort)
+	}
+	req.NetworkCIDR = strings.TrimSpace(req.NetworkCIDR)
 	if req.NetworkCIDR == "" {
 		req.NetworkCIDR = "10.144.0.0/24"
 	}
-	if req.ServerIPv4 == "" {
-		req.ServerIPv4 = "10.144.0.1/24"
+	_, parsedNet, cidrErr := net.ParseCIDR(req.NetworkCIDR)
+	if cidrErr != nil || parsedNet == nil || parsedNet.IP.To4() == nil {
+		return nil, fmt.Errorf("无效的共享内网网段 CIDR: %q", req.NetworkCIDR)
 	}
-	if err := easytier.ValidateCIDR(req.NetworkCIDR); err != nil {
-		return nil, err
+	ones, bits := parsedNet.Mask.Size()
+	if bits != 32 || ones < 16 || ones > 30 {
+		return nil, fmt.Errorf("共享内网网段掩码需在 /16 到 /30 之间: %q", req.NetworkCIDR)
+	}
+	netStart := binary.BigEndian.Uint32(parsedNet.IP.To4())
+	netEnd := netStart + (uint32(1) << uint(32-ones)) - 1
+	req.ServerIPv4 = strings.TrimSpace(req.ServerIPv4)
+	if req.ServerIPv4 == "" {
+		var b [4]byte
+		binary.BigEndian.PutUint32(b[:], netStart+1)
+		req.ServerIPv4 = fmt.Sprintf("%s/%d", net.IP(b[:]).String(), ones)
 	}
 	if err := easytier.ValidateVirtualIP(req.ServerIPv4); err != nil {
 		return nil, err
 	}
-	if req.AdminUser != "" && len(req.AdminPass) < 6 {
-		return nil, errors.New("初始管理员密码长度至少 6 位")
+	srvHostIP := req.ServerIPv4
+	if idx := strings.IndexByte(srvHostIP, '/'); idx > 0 {
+		srvHostIP = srvHostIP[:idx]
+	}
+	srvIP4 := net.ParseIP(srvHostIP).To4()
+	if srvIP4 == nil || !parsedNet.Contains(srvIP4) {
+		return nil, fmt.Errorf("服务端虚拟 IP %s 不在共享内网网段 %s 内", req.ServerIPv4, req.NetworkCIDR)
+	}
+	srvU32 := binary.BigEndian.Uint32(srvIP4)
+	if srvU32 == netStart || srvU32 == netEnd {
+		return nil, fmt.Errorf("服务端虚拟 IP %s 不能为网段网络地址或广播地址", req.ServerIPv4)
+	}
+	if req.AdminUser != "" {
+		if len(req.AdminPass) < 6 {
+			return nil, errors.New("初始管理员密码长度至少 6 位")
+		}
+		if strings.ContainsAny(req.AdminPass, "\r\n") {
+			return nil, errors.New("初始管理员密码不能包含换行符")
+		}
 	}
 
 	var logs []string
@@ -264,6 +343,20 @@ func DeployRemote(ctx context.Context, st *store.Store, req DeployRequest, logFn
 	scan, err := scanConnected(ctx, sshc, req.Host, req.InstallDir, req.HubPort, req.RelayPort, req.WSPort)
 	if err != nil {
 		return nil, err
+	}
+	// Hard platform incompatibilities can NEVER be bypassed by Force.
+	var hardBlockers []string
+	if !strings.EqualFold(scan.OS, "Linux") {
+		hardBlockers = append(hardBlockers, fmt.Sprintf("目标系统为 %s，仅支持 Linux", scan.OS))
+	}
+	if !scan.HasSystemd {
+		hardBlockers = append(hardBlockers, "目标机未检测到 systemd")
+	}
+	if scan.Arch == "" {
+		hardBlockers = append(hardBlockers, "不支持的目标 CPU 架构")
+	}
+	if len(hardBlockers) > 0 {
+		return nil, fmt.Errorf("目标服务器环境不满足硬性要求：%s", strings.Join(hardBlockers, "；"))
 	}
 	if !scan.ReadyToDeploy && !req.Force {
 		return nil, fmt.Errorf("部署前探查发现冲突，已中止（未修改目标机）：%s", strings.Join(scan.Conflicts, "；"))
@@ -301,22 +394,24 @@ func DeployRemote(ctx context.Context, st *store.Store, req DeployRequest, logFn
 	}
 	defer cleanupHubBin()
 
-	binDir := filepath.Join(req.InstallDir, "bin")
+	binDir := path.Join(req.InstallDir, "bin")
+	dataDir := path.Join(req.InstallDir, "hub-data")
+	fpPath := path.Join(dataDir, "tls.fingerprint")
 	if req.Force && (scan.ExistingHub || scan.ExistingCore) {
-		emit("已启用覆盖模式，正在停止旧服务...")
-		_, _ = sshc.RunSudo(ctx, "systemctl stop easytier-hub easytier-server 2>/dev/null || true", req.SudoPassword)
+		emit("已启用覆盖模式，正在停止旧服务并清理旧指纹标记...")
+		_, _ = sshc.RunSudo(ctx, "systemctl stop easytier-hub easytier-server 2>/dev/null || true; rm -f "+sshx.ShellQuote(fpPath), req.SudoPassword)
 	}
 
 	emit("推送插件内置二进制 easytier-core / easytier-cli / etdeck 到目标服务器...")
-	if err := sshc.UploadFile(ctx, etBins.CorePath, filepath.Join(binDir, "easytier-core"), 0o755, req.SudoPassword); err != nil {
+	if err := sshc.UploadFile(ctx, etBins.CorePath, path.Join(binDir, "easytier-core"), 0o755, req.SudoPassword); err != nil {
 		return nil, fmt.Errorf("上传 easytier-core 失败: %w", err)
 	}
 	if etBins.CLIPath != "" {
-		if err := sshc.UploadFile(ctx, etBins.CLIPath, filepath.Join(binDir, "easytier-cli"), 0o755, req.SudoPassword); err != nil {
+		if err := sshc.UploadFile(ctx, etBins.CLIPath, path.Join(binDir, "easytier-cli"), 0o755, req.SudoPassword); err != nil {
 			return nil, fmt.Errorf("上传 easytier-cli 失败: %w", err)
 		}
 	}
-	if err := sshc.UploadFile(ctx, hubBinPath, filepath.Join(binDir, "etdeck"), 0o755, req.SudoPassword); err != nil {
+	if err := sshc.UploadFile(ctx, hubBinPath, path.Join(binDir, "etdeck"), 0o755, req.SudoPassword); err != nil {
 		return nil, fmt.Errorf("上传 etdeck 失败: %w", err)
 	}
 
@@ -334,13 +429,13 @@ func DeployRemote(ctx context.Context, st *store.Store, req DeployRequest, logFn
 	hubCfg := hub.Config{
 		ListenAddr:             fmt.Sprintf("0.0.0.0:%d", req.HubPort),
 		PublicHost:             req.Host,
-		DataDir:                filepath.Join(req.InstallDir, "hub-data"),
-		CertFile:               filepath.Join(req.InstallDir, "hub-data", "tls.crt"),
-		KeyFile:                filepath.Join(req.InstallDir, "hub-data", "tls.key"),
+		DataDir:                dataDir,
+		CertFile:               path.Join(dataDir, "tls.crt"),
+		KeyFile:                path.Join(dataDir, "tls.key"),
 		EasyTierService:        hub.DefaultServiceName,
-		EasyTierConfigPath:     filepath.Join(req.InstallDir, "easytier-server.toml"),
-		EasyTierCoreBin:        filepath.Join(binDir, "easytier-core"),
-		EasyTierCLIBin:         filepath.Join(binDir, "easytier-cli"),
+		EasyTierConfigPath:     path.Join(req.InstallDir, "easytier-server.toml"),
+		EasyTierCoreBin:        path.Join(binDir, "easytier-core"),
+		EasyTierCLIBin:         path.Join(binDir, "easytier-cli"),
 		EasyTierRPCPortal:      hub.DefaultRPCPortal,
 		EasyTierVersion:        etBins.Version,
 		NetworkName:            netName,
@@ -360,7 +455,7 @@ func DeployRemote(ctx context.Context, st *store.Store, req DeployRequest, logFn
 	serverTOML := easytier.RenderServerTOML(hubCfg.ToEasyTierServerConfig())
 
 	emit("写入 hub.json 与 easytier-server.toml...")
-	if err := sshc.WriteFile(ctx, filepath.Join(req.InstallDir, "hub.json"), hubCfgJSON, 0o600, true, req.SudoPassword); err != nil {
+	if err := sshc.WriteFile(ctx, path.Join(req.InstallDir, "hub.json"), hubCfgJSON, 0o600, true, req.SudoPassword); err != nil {
 		return nil, err
 	}
 	if err := sshc.WriteFile(ctx, hubCfg.EasyTierConfigPath, []byte(serverTOML), 0o600, true, req.SudoPassword); err != nil {
@@ -396,7 +491,7 @@ RestartSec=3
 
 [Install]
 WantedBy=multi-user.target
-`, filepath.Join(binDir, "etdeck"), filepath.Join(req.InstallDir, "hub.json"))
+`, path.Join(binDir, "etdeck"), path.Join(req.InstallDir, "hub.json"))
 
 	emit("安装并启动 systemd 服务 (easytier-server & easytier-hub)...")
 	if err := sshc.WriteFile(ctx, "/etc/systemd/system/easytier-server.service", []byte(coreUnit), 0o644, true, req.SudoPassword); err != nil {
@@ -435,13 +530,16 @@ fi
 
 	// Wait for TLS fingerprint file generated by easytier-hub on startup
 	var fp string
-	fpPath := filepath.Join(hubCfg.DataDir, "tls.fingerprint")
 	for i := 0; i < 20; i++ {
 		if raw, err := sshc.ReadFile(ctx, fpPath, true, req.SudoPassword); err == nil && strings.TrimSpace(raw) != "" {
 			fp = hub.NormalizeFingerprint(raw)
 			break
 		}
-		time.Sleep(300 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(300 * time.Millisecond):
+		}
 	}
 	if fp == "" {
 		return nil, errors.New("easytier-hub 已启动但未生成 TLS 指纹，请检查目标机 journalctl -u easytier-hub")
@@ -450,24 +548,14 @@ fi
 	hubURL := fmt.Sprintf("https://%s", net.JoinHostPort(req.Host, strconv.Itoa(req.HubPort)))
 	emit(fmt.Sprintf("验活远端 Hub (%s)...", hubURL))
 	hc := hub.NewClient(hubURL, "", fp)
+	defer hc.Close()
 	if _, err := hc.Health(ctx); err != nil {
 		emit("警告: 客户端直连 Hub HTTPS 验活未通过（可能是云安全组尚未放行 Hub 端口）：" + err.Error())
 	} else {
 		emit("Hub HTTPS 连通性及 TLS 指纹校验通过")
 	}
 
-	var adminPub *hub.PublicUser
-	if strings.TrimSpace(req.AdminUser) != "" && req.AdminPass != "" {
-		emit(fmt.Sprintf("通过当前 SSH 通道注册初始管理员账号 %q ...", req.AdminUser))
-		regRes, err := runRemoteRegister(ctx, sshc, req.Host, filepath.Join(binDir, "etdeck"), filepath.Join(req.InstallDir, "hub.json"), req.AdminUser, req.AdminPass, hub.RoleAdmin, "", "SSH 部署初始化管理员", req.SudoPassword)
-		if err != nil {
-			return nil, fmt.Errorf("服务部署成功，但初始管理员注册失败: %w", err)
-		}
-		adminPub = &regRes.User
-		emit("初始管理员注册完成")
-	}
-
-	return &DeployResult{
+	out := &DeployResult{
 		Host:               req.Host,
 		HubURL:             hubURL,
 		HubPort:            req.HubPort,
@@ -478,9 +566,22 @@ fi
 		ServerIPv4:         req.ServerIPv4,
 		Listeners:          listeners,
 		EasyTierVersion:    etBins.Version,
-		AdminUser:          adminPub,
 		Logs:               logs,
-	}, nil
+	}
+
+	if strings.TrimSpace(req.AdminUser) != "" && req.AdminPass != "" {
+		emit(fmt.Sprintf("通过当前 SSH 通道注册初始管理员账号 %q ...", req.AdminUser))
+		regRes, err := runRemoteRegister(ctx, sshc, req.Host, path.Join(binDir, "etdeck"), path.Join(req.InstallDir, "hub.json"), req.AdminUser, req.AdminPass, hub.RoleAdmin, "", "SSH 部署初始化管理员", req.SudoPassword)
+		if err != nil {
+			out.Logs = append(logs, fmt.Sprintf("[%s] 初始管理员注册失败: %v", time.Now().Format("15:04:05"), err))
+			return out, fmt.Errorf("服务部署成功（Hub 指纹 %s），但初始管理员注册失败: %w", fp, err)
+		}
+		out.AdminUser = &regRes.User
+		emit("初始管理员注册完成")
+		out.Logs = logs
+	}
+
+	return out, nil
 }
 
 func resolveRemoteHubBinary(ctx context.Context, targetArch string) (string, func(), error) {
@@ -503,9 +604,11 @@ func resolveRemoteHubBinary(ctx context.Context, targetArch string) (string, fun
 			return sibling, noop, nil
 		}
 	}
-	distCand := filepath.Join("dist", fmt.Sprintf("etdeck-linux-%s", targetArch))
-	if st, err := os.Stat(distCand); err == nil && !st.IsDir() {
-		return distCand, noop, nil
+	if strings.TrimSpace(os.Getenv("ETDECK_ALLOW_CWD_BIN")) == "1" {
+		distCand := filepath.Join("dist", fmt.Sprintf("etdeck-linux-%s", targetArch))
+		if st, err := os.Stat(distCand); err == nil && st.Mode().IsRegular() {
+			return distCand, noop, nil
+		}
 	}
 	// Try cross-compiling on the fly if running from source tree with Go available
 	if _, err := os.Stat("go.mod"); err == nil {

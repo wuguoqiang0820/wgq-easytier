@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"wgq-easytier/internal/atomicfile"
 	"wgq-easytier/internal/easytier"
 	"wgq-easytier/internal/flock"
 )
@@ -122,8 +123,9 @@ type fileState struct {
 type Store struct {
 	home     string
 	key      []byte
+	apiToken string
 	deviceID string
-	mu       sync.Mutex
+	mu       sync.RWMutex
 }
 
 func DefaultHome() string {
@@ -149,11 +151,16 @@ func Open(home string) (*Store, error) {
 		return nil, err
 	}
 	key, err := loadOrCreateKey(filepath.Join(home, "master.key"))
+	if err != nil {
+		unlock()
+		return nil, err
+	}
+	apiTok, err := loadOrCreateAPIToken(filepath.Join(home, "api.token"))
 	unlock()
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{home: home, key: key}
+	s := &Store{home: home, key: key, apiToken: apiTok}
 	if err := s.update(func(st *fileState) error {
 		if st.Settings.EasyTierVersion == "" {
 			st.Settings.EasyTierVersion = easytier.DefaultVersion
@@ -171,6 +178,7 @@ func Open(home string) (*Store, error) {
 
 func (s *Store) Home() string           { return s.home }
 func (s *Store) DeviceID() string       { return s.deviceID }
+func (s *Store) LocalAPIToken() string  { return s.apiToken }
 func (s *Store) CacheDir() string       { return filepath.Join(s.home, "cache") }
 func (s *Store) RunDir() string         { return filepath.Join(s.home, "run") }
 func (s *Store) KnownHostsPath() string { return filepath.Join(s.home, "known_hosts") }
@@ -226,7 +234,8 @@ func (s *Store) GetServer(idOrName string) (*ServerRecord, error) {
 	return found, err
 }
 
-// UpsertServer inserts or updates a server record (matched by ID or Host+HubPort+Username).
+// UpsertServer inserts or updates a server record (matched by ID or Host+HubPort),
+// preserving local mesh preferences and saved port forwards on re-login.
 func (s *Store) UpsertServer(rec ServerRecord) (ServerRecord, error) {
 	now := time.Now().UTC()
 	var saved ServerRecord
@@ -235,24 +244,38 @@ func (s *Store) UpsertServer(rec ServerRecord) (ServerRecord, error) {
 			sameID := rec.ID != "" && existing.ID == rec.ID
 			sameEndpoint := rec.ID == "" && strings.EqualFold(existing.Host, rec.Host) && existing.HubPort == rec.HubPort
 			if sameID || sameEndpoint {
-				rec.ID = existing.ID
-				if rec.Name == "" {
-					rec.Name = existing.Name
+				merged := *existing
+				if strings.TrimSpace(rec.Name) != "" {
+					merged.Name = strings.TrimSpace(rec.Name)
 				}
-				if rec.CreatedAt.IsZero() {
-					rec.CreatedAt = existing.CreatedAt
+				merged.Host = rec.Host
+				merged.HubPort = rec.HubPort
+				merged.HubURL = rec.HubURL
+				if rec.HubCertFingerprint != "" {
+					merged.HubCertFingerprint = rec.HubCertFingerprint
 				}
-				rec.UpdatedAt = now
-				cp := rec
-				st.Servers[i] = &cp
-				saved = cp
+				merged.Username = rec.Username
+				merged.Role = rec.Role
+				merged.SessionToken = rec.SessionToken
+				if rec.AssignedIPv4 != "" {
+					merged.AssignedIPv4 = rec.AssignedIPv4
+				}
+				if rec.NetworkName != "" {
+					merged.NetworkName = rec.NetworkName
+				}
+				if merged.CreatedAt.IsZero() {
+					merged.CreatedAt = now
+				}
+				merged.UpdatedAt = now
+				st.Servers[i] = &merged
+				saved = merged
 				return nil
 			}
 		}
 		if rec.ID == "" {
 			rec.ID = newID("srv")
 		}
-		if rec.Name == "" {
+		if strings.TrimSpace(rec.Name) == "" {
 			rec.Name = rec.Host
 		}
 		rec.CreatedAt = now
@@ -296,8 +319,8 @@ func (s *Store) DeleteServer(id string) error {
 }
 
 func (s *Store) read(fn func(*fileState) error) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	unlock, err := flock.OpenAndLock(filepath.Join(s.home, "state.lock"), false)
 	if err != nil {
 		return err
@@ -378,16 +401,12 @@ func (s *Store) saveUnlocked(st *fileState) error {
 	if err != nil {
 		return err
 	}
-	tmp := s.statePath() + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, s.statePath())
+	return atomicfile.WriteFile(s.statePath(), data, 0o600)
 }
 
 func (s *Store) encrypt(plain string) (string, error) {
-	if plain == "" || strings.HasPrefix(plain, encPrefix) {
-		return plain, nil
+	if plain == "" {
+		return "", nil
 	}
 	block, err := aes.NewCipher(s.key)
 	if err != nil {
@@ -432,21 +451,49 @@ func (s *Store) decrypt(cipherText string) (string, error) {
 }
 
 func loadOrCreateKey(path string) ([]byte, error) {
-	if raw, err := os.ReadFile(path); err == nil {
+	raw, err := os.ReadFile(path)
+	if err == nil {
 		decoded, decErr := base64.RawStdEncoding.DecodeString(strings.TrimSpace(string(raw)))
-		if decErr == nil && len(decoded) == 32 {
-			return decoded, nil
+		if decErr != nil || len(decoded) != 32 {
+			return nil, fmt.Errorf("本地加密密钥 %s 格式损坏（拒绝覆盖以免凭据丢失）", path)
 		}
+		return decoded, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("读取本地加密密钥 %s 失败: %w", path, err)
 	}
 	key := make([]byte, 32)
 	if _, err := io.ReadFull(rand.Reader, key); err != nil {
 		return nil, err
 	}
 	enc := base64.RawStdEncoding.EncodeToString(key)
-	if err := os.WriteFile(path, []byte(enc+"\n"), 0o600); err != nil {
+	if err := atomicfile.WriteFileExclusive(path, []byte(enc+"\n"), 0o600); err != nil {
 		return nil, err
 	}
 	return key, nil
+}
+
+func loadOrCreateAPIToken(path string) (string, error) {
+	raw, err := os.ReadFile(path)
+	if err == nil {
+		tok := strings.TrimSpace(string(raw))
+		if len(tok) >= 32 {
+			return tok, nil
+		}
+		return "", fmt.Errorf("本地 API 令牌文件 %s 格式损坏", path)
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("读取本地 API 令牌 %s 失败: %w", path, err)
+	}
+	buf := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, buf); err != nil {
+		return "", err
+	}
+	tok := base64.RawURLEncoding.EncodeToString(buf)
+	if err := atomicfile.WriteFileExclusive(path, []byte(tok+"\n"), 0o600); err != nil {
+		return "", err
+	}
+	return tok, nil
 }
 
 func newID(prefix string) string {

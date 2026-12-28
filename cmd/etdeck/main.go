@@ -59,7 +59,7 @@ func printUsage() {
 	fmt.Println(`wgq-easytier (etdeck) — EasyTier 远程 SSH 部署 + 独立账号控制面 + 共享内网客户端
 
 用法:
-  etdeck serve [--addr 127.0.0.1:18510] [--home ~/.etdeck]
+  etdeck serve [--addr 127.0.0.1:18510] [--home ~/.etdeck] [--allow-remote]
       启动本地 Web 控制台与后台 EasyTier 内网同步服务
 
   etdeck hub serve --config /opt/wgq-easytier/hub.json
@@ -69,23 +69,43 @@ func printUsage() {
 
   etdeck server scan --host <ip> [--user root] [--password ... | --key-file ...]
   etdeck server deploy --host <ip> [--admin-user admin --admin-pass ...]
-  etdeck server register-admin --host <ip> --username <admin> --password <pass>
+  etdeck server register-admin --host <ip> --username <admin> --account-password <pass>
   etdeck server uninstall --host <ip>
 
-  etdeck account login --host <ip> [--port 18500] --username <u> --password <p>
+  etdeck account login --host <ip> [--port 18500] --username <u> [--password <p> | --password-stdin]
   etdeck account list
   etdeck account logout <server-id-or-host>
 
-  etdeck mesh join <server-id-or-host> [--no-tun]
+  etdeck mesh join [--no-tun] <server-id-or-host>
   etdeck mesh leave <server-id-or-host>
   etdeck mesh topology <server-id-or-host>`)
+}
+
+func isLoopbackListenAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return false
+	}
+	host = strings.Trim(strings.ToLower(host), "[]")
+	if host == "localhost" || host == "127.0.0.1" || host == "::1" {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
 }
 
 func cmdServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	addr := fs.String("addr", "127.0.0.1:18510", "Web 控制台监听地址")
 	home := fs.String("home", "", "本地状态目录 (默认 ~/.etdeck)")
+	allowRemote := fs.Bool("allow-remote", false, "允许监听非本机地址（需配合 api.token 鉴权）")
 	_ = fs.Parse(args)
+
+	if !*allowRemote && !isLoopbackListenAddr(*addr) {
+		return fmt.Errorf("安全策略限制：禁止在非本机地址 %q 上监听；如确需局域网监听请显式指定 --allow-remote", *addr)
+	}
 
 	a, err := app.New(*home)
 	if err != nil {
@@ -100,8 +120,12 @@ func cmdServe(args []string) error {
 
 	srv := &http.Server{
 		Addr:              *addr,
-		Handler:           newWebHandler(a),
+		Handler:           newWebHandler(a, *allowRemote),
 		ReadHeaderTimeout: 15 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      180 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 	}
 
 	go func() {
@@ -145,6 +169,10 @@ func cmdHub(args []string) error {
 			Addr:              cfg.ListenAddr,
 			Handler:           hubSrv,
 			ReadHeaderTimeout: 15 * time.Second,
+			ReadTimeout:       30 * time.Second,
+			WriteTimeout:      60 * time.Second,
+			IdleTimeout:       120 * time.Second,
+			MaxHeaderBytes:    64 << 10,
 			TLSConfig: &tls.Config{
 				MinVersion:   tls.VersionTLS12,
 				Certificates: []tls.Certificate{cert},
@@ -188,6 +216,12 @@ func cmdHub(args []string) error {
 			if sc.Scan() {
 				pw = strings.TrimRight(sc.Text(), "\r\n")
 			}
+			if err := sc.Err(); err != nil {
+				return emitErr(*asJSON, fmt.Errorf("读取标准输入密码失败: %w", err))
+			}
+		}
+		if strings.ContainsAny(pw, "\r\n") {
+			return emitErr(*asJSON, errors.New("密码不能包含换行符"))
 		}
 		cfg, err := hub.LoadConfig(*cfgPath)
 		if err != nil {
@@ -201,7 +235,14 @@ func cmdHub(args []string) error {
 		if err != nil {
 			return emitErr(*asJSON, err)
 		}
-		fpRaw, _ := os.ReadFile(filepath.Join(cfg.DataDir, "tls.fingerprint"))
+		fp := ""
+		if derived, fErr := hub.CertFingerprintFromFile(cfg.CertFile); fErr == nil {
+			fp = derived
+		} else if fpRaw, rErr := os.ReadFile(filepath.Join(filepath.Dir(cfg.CertFile), "tls.fingerprint")); rErr == nil {
+			fp = hub.NormalizeFingerprint(string(fpRaw))
+		} else if fpRaw, rErr := os.ReadFile(filepath.Join(cfg.DataDir, "tls.fingerprint")); rErr == nil {
+			fp = hub.NormalizeFingerprint(string(fpRaw))
+		}
 		_, portStr, _ := net.SplitHostPort(cfg.ListenAddr)
 		hubPort, _ := strconv.Atoi(portStr)
 		if hubPort <= 0 {
@@ -210,7 +251,7 @@ func cmdHub(args []string) error {
 		return emitOK(*asJSON, map[string]any{
 			"user":               user,
 			"hubPort":            hubPort,
-			"hubCertFingerprint": hub.NormalizeFingerprint(string(fpRaw)),
+			"hubCertFingerprint": fp,
 			"networkName":        cfg.NetworkName,
 		})
 	default:
@@ -259,15 +300,28 @@ func cmdServer(args []string) error {
 		}
 		privKey = k
 	}
+	if *sshPass == "" {
+		*sshPass = os.Getenv("ETDECK_SSH_PASSWORD")
+	}
+	if *sudoPass == "" {
+		*sudoPass = os.Getenv("ETDECK_SUDO_PASSWORD")
+	}
+	if *adminPass == "" {
+		*adminPass = os.Getenv("ETDECK_ADMIN_PASSWORD")
+	}
+	if *regPass == "" {
+		*regPass = os.Getenv("ETDECK_ACCOUNT_PASSWORD")
+	}
 	sshParams := deploy.SSHParams{
-		Host:         *host,
-		SSHPort:      *sshPort,
-		SSHUser:      *sshUser,
-		SSHPassword:  *sshPass,
-		SSHKey:       privKey,
-		SSHKeyPass:   *keyPass,
-		SudoPassword: *sudoPass,
-		SSHInsecure:  *insecure,
+		Host:          *host,
+		SSHPort:       *sshPort,
+		SSHUser:       *sshUser,
+		SSHPassword:   *sshPass,
+		SSHKey:        privKey,
+		SSHKeyPass:    *keyPass,
+		SudoPassword:  *sudoPass,
+		SSHInsecure:   *insecure,
+		UseLocalAgent: true,
 	}
 
 	a, err := app.New(*home)
@@ -342,7 +396,8 @@ func cmdAccount(args []string) error {
 	host := fs.String("host", "", "远程服务器地址")
 	port := fs.Int("port", hub.DefaultHubPort, "Hub HTTPS 端口")
 	username := fs.String("username", "", "独立 EasyTier 账号")
-	password := fs.String("password", "", "密码")
+	password := fs.String("password", "", "密码（推荐改用 --password-stdin 或 ETDECK_PASSWORD 环境变量）")
+	passStdin := fs.Bool("password-stdin", false, "从标准输入读取密码")
 	asJSON := fs.Bool("json", false, "JSON 输出")
 	_ = fs.Parse(args[1:])
 
@@ -355,11 +410,23 @@ func cmdAccount(args []string) error {
 
 	switch sub {
 	case "login":
+		pw := *password
+		if *passStdin {
+			sc := bufio.NewScanner(os.Stdin)
+			if sc.Scan() {
+				pw = strings.TrimRight(sc.Text(), "\r\n")
+			}
+			if err := sc.Err(); err != nil {
+				return emitErr(*asJSON, fmt.Errorf("读取标准输入密码失败: %w", err))
+			}
+		} else if pw == "" {
+			pw = os.Getenv("ETDECK_PASSWORD")
+		}
 		pub, prof, err := a.LoginServer(ctx, app.LoginRequest{
 			Host:     *host,
 			HubPort:  *port,
 			Username: *username,
-			Password: *password,
+			Password: pw,
 		})
 		if err != nil {
 			return emitErr(*asJSON, err)
@@ -391,9 +458,24 @@ func cmdMesh(args []string) error {
 	sub := args[0]
 	fs := flag.NewFlagSet("mesh "+sub, flag.ExitOnError)
 	home := fs.String("home", "", "本地状态目录")
-	noTun := fs.Bool("no-tun", false, "以无 TUN 模式启动")
+	noTun := fs.Bool("no-tun", false, "以无 TUN 模式启动（仅本次临时生效）")
 	asJSON := fs.Bool("json", false, "JSON 输出")
-	_ = fs.Parse(args[1:])
+	// Allow trailing flags after positional server target (e.g. `etdeck mesh join myhost --no-tun`).
+	var reorderedFlags, positional []string
+	rawArgs := args[1:]
+	for i := 0; i < len(rawArgs); i++ {
+		arg := rawArgs[i]
+		if strings.HasPrefix(arg, "-") {
+			reorderedFlags = append(reorderedFlags, arg)
+			if (arg == "--home" || arg == "-home") && i+1 < len(rawArgs) {
+				i++
+				reorderedFlags = append(reorderedFlags, rawArgs[i])
+			}
+		} else {
+			positional = append(positional, arg)
+		}
+	}
+	_ = fs.Parse(append(reorderedFlags, positional...))
 	if fs.NArg() < 1 {
 		return errors.New("请指定服务器 ID 或地址")
 	}
@@ -412,11 +494,7 @@ func cmdMesh(args []string) error {
 	}
 	switch sub {
 	case "join":
-		if *noTun {
-			t := true
-			_, _ = a.UpdateLocalMeshPrefs(srv.ID, app.LocalMeshPrefs{LocalNoTun: &t})
-		}
-		st, prof, err := a.JoinMesh(ctx, srv.ID)
+		st, prof, err := a.JoinMeshWithOptions(ctx, srv.ID, *noTun)
 		if err != nil {
 			return emitErr(*asJSON, err)
 		}
@@ -425,7 +503,7 @@ func cmdMesh(args []string) error {
 		defer stop()
 		a.StartBackgroundSync()
 		<-sigCtx.Done()
-		_ = a.LeaveMesh(srv.ID)
+		_ = a.StopMesh(srv.ID)
 		return nil
 	case "leave":
 		_ = a.LeaveMesh(srv.ID)

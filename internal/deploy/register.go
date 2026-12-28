@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"path/filepath"
+	"path"
 	"strconv"
 	"strings"
 
@@ -31,6 +31,7 @@ type SSHRegisterResult struct {
 	HubPort            int            `json:"hubPort"`
 	HubCertFingerprint string         `json:"hubCertFingerprint,omitempty"`
 	NetworkName        string         `json:"networkName,omitempty"`
+	AutoLoginError     string         `json:"autoLoginError,omitempty"`
 	User               hub.PublicUser `json:"user"`
 }
 
@@ -48,12 +49,19 @@ func RegisterAccountViaSSH(ctx context.Context, st *store.Store, req SSHRegister
 	if len(req.Password) < 6 {
 		return nil, errors.New("密码长度至少 6 位")
 	}
+	if strings.ContainsAny(req.Password, "\r\n") {
+		return nil, errors.New("密码不能包含换行符")
+	}
 	role := strings.ToLower(strings.TrimSpace(req.Role))
 	if role == "" {
 		role = hub.RoleAdmin
 	}
 	if role != hub.RoleAdmin && role != hub.RoleUser {
 		return nil, errors.New("角色仅支持 admin 或 user")
+	}
+	dir, err := ValidateRemoteInstallDir(req.InstallDir)
+	if err != nil {
+		return nil, err
 	}
 
 	sshc, err := dialSSH(ctx, st, req.SSHParams)
@@ -62,12 +70,8 @@ func RegisterAccountViaSSH(ctx context.Context, st *store.Store, req SSHRegister
 	}
 	defer sshc.Close()
 
-	dir := strings.TrimSpace(req.InstallDir)
-	if dir == "" {
-		dir = hub.DefaultInstallDir
-	}
-	hubBin := filepath.Join(dir, "bin", "etdeck")
-	hubCfg := filepath.Join(dir, "hub.json")
+	hubBin := path.Join(dir, "bin", "etdeck")
+	hubCfg := path.Join(dir, "hub.json")
 
 	checkCmd := fmt.Sprintf("[ -x %s ] && [ -f %s ]", sshx.ShellQuote(hubBin), sshx.ShellQuote(hubCfg))
 	if res, err := sshc.RunSudo(ctx, checkCmd, req.SudoPassword); err != nil || !res.OK() {
@@ -103,12 +107,12 @@ func runRemoteRegister(ctx context.Context, sshc *sshx.Client, host, hubBin, hub
 	if isRoot {
 		res, err = sshc.RunInput(ctx, strings.Join(args, " "), password+"\n")
 	} else {
-		// Upload password to a 0600 tmp file, feed stdin via sudo, and shred/delete immediately
-		tmpPass := fmt.Sprintf("/tmp/.etdeck-reg-%d", len(username)+len(host))
-		if werr := sshc.WriteFile(ctx, tmpPass, []byte(password+"\n"), 0o600, false, ""); werr != nil {
+		// Create a random 0600 temp file atomically via umask 077 + mktemp and clean up immediately.
+		tmpPass, cleanup, werr := sshc.WriteTempSecret(ctx, []byte(password+"\n"))
+		if werr != nil {
 			return nil, werr
 		}
-		defer func() { _, _ = sshc.Run(context.Background(), "rm -f "+sshx.ShellQuote(tmpPass)) }()
+		defer cleanup()
 		cmd := fmt.Sprintf("%s < %s", strings.Join(args, " "), sshx.ShellQuote(tmpPass))
 		res, err = sshc.RunSudo(ctx, cmd, sudoPass)
 	}

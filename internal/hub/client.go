@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -22,9 +23,10 @@ type Client struct {
 	token    string
 	expected string
 
-	fpMu        sync.Mutex
-	observedFP  string
-	httpClient  *http.Client
+	fpMu       sync.Mutex
+	observedFP string
+	transport  *http.Transport
+	httpClient *http.Client
 }
 
 func NewClient(baseURL, token, expectedFingerprint string) *Client {
@@ -34,7 +36,20 @@ func NewClient(baseURL, token, expectedFingerprint string) *Client {
 		expected: NormalizeFingerprint(expectedFingerprint),
 	}
 	tr := &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   4,
+		MaxConnsPerHost:       8,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 15 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
 		TLSClientConfig: &tls.Config{
+			MinVersion:         tls.VersionTLS12,
 			InsecureSkipVerify: true, // Verified via TOFU SHA-256 fingerprint below
 			VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 				if len(rawCerts) == 0 {
@@ -51,8 +66,22 @@ func NewClient(baseURL, token, expectedFingerprint string) *Client {
 			},
 		},
 	}
-	c.httpClient = &http.Client{Transport: tr, Timeout: 20 * time.Second}
+	c.transport = tr
+	c.httpClient = &http.Client{
+		Transport: tr,
+		Timeout:   20 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	return c
+}
+
+// Close releases any idle keep-alive connections held by this client's transport.
+func (c *Client) Close() {
+	if c != nil && c.transport != nil {
+		c.transport.CloseIdleConnections()
+	}
 }
 
 func (c *Client) ObservedFingerprint() string {
@@ -75,6 +104,9 @@ type APIError struct {
 func (e *APIError) Error() string { return e.Msg }
 
 func (c *Client) do(ctx context.Context, method, path string, body any, out any) error {
+	if !strings.HasPrefix(strings.ToLower(c.baseURL), "https://") {
+		return errors.New("安全策略限制：Hub 客户端仅允许通过 HTTPS 协议通信")
+	}
 	var r io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -98,6 +130,21 @@ func (c *Client) do(ctx context.Context, method, path string, body any, out any)
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.TLS == nil || len(resp.TLS.PeerCertificates) == 0 {
+		return errors.New("远端 Hub 响应缺少有效的 TLS 证书链")
+	}
+	fp := CertFingerprint(resp.TLS.PeerCertificates[0].Raw)
+	if c.expected != "" && c.expected != fp {
+		return fmt.Errorf("远端 Hub TLS 证书指纹不匹配（期望 %s，实际 %s）", c.expected, fp)
+	}
+	c.fpMu.Lock()
+	if c.observedFP == "" {
+		c.observedFP = fp
+	}
+	c.fpMu.Unlock()
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return &APIError{Status: resp.StatusCode, Msg: fmt.Sprintf("远端 Hub 返回意外重定向 (HTTP %d)，已拒绝跟随", resp.StatusCode)}
+	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
 		return err
@@ -240,8 +287,14 @@ func (c *Client) AdminPutRawConfig(ctx context.Context, content string, restart 
 }
 
 func (c *Client) AdminServiceAction(ctx context.Context, action string) (map[string]any, error) {
+	act := strings.TrimSpace(action)
+	switch act {
+	case "start", "stop", "restart":
+	default:
+		return nil, fmt.Errorf("不支持的服务操作: %s", act)
+	}
 	var out map[string]any
-	err := c.do(ctx, http.MethodPost, "/hub/api/v1/admin/easytier/service/"+action, nil, &out)
+	err := c.do(ctx, http.MethodPost, "/hub/api/v1/admin/easytier/service/"+url.PathEscape(act), nil, &out)
 	return out, err
 }
 
@@ -269,12 +322,12 @@ func (c *Client) AdminCreateUser(ctx context.Context, payload map[string]any) (P
 
 func (c *Client) AdminUpdateUser(ctx context.Context, id string, payload map[string]any) (map[string]any, error) {
 	var out map[string]any
-	err := c.do(ctx, http.MethodPut, "/hub/api/v1/admin/users/"+id, payload, &out)
+	err := c.do(ctx, http.MethodPut, "/hub/api/v1/admin/users/"+url.PathEscape(strings.TrimSpace(id)), payload, &out)
 	return out, err
 }
 
 func (c *Client) AdminDeleteUser(ctx context.Context, id string, rotate bool) (map[string]any, error) {
 	var out map[string]any
-	err := c.do(ctx, http.MethodDelete, fmt.Sprintf("/hub/api/v1/admin/users/%s?rotate=%v", id, rotate), nil, &out)
+	err := c.do(ctx, http.MethodDelete, fmt.Sprintf("/hub/api/v1/admin/users/%s?rotate=%v", url.PathEscape(strings.TrimSpace(id)), rotate), nil, &out)
 	return out, err
 }

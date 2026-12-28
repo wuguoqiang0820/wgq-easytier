@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"wgq-easytier/internal/atomicfile"
 	"wgq-easytier/internal/easytier"
 )
 
@@ -145,18 +146,11 @@ func LoadConfig(path string) (*Config, error) {
 
 func SaveConfig(path string, cfg *Config) error {
 	cfg.ApplyDefaults()
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return atomicfile.WriteFile(path, data, 0o600)
 }
 
 func randomSlug(nBytes int) string {

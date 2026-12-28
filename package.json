@@ -5,13 +5,14 @@
   "type": "module",
   "scripts": {
     "lint:ui": "node scripts/lint-ui.mjs",
-    "test": "node scripts/lint-ui.mjs --quiet && node --test dsh/tests/*.test.mjs"
+    "test": "node scripts/lint-ui.mjs --quiet && node --test dsh/tests/plugin.test.mjs"
   },
   "devDependencies": {
-    "@wgq/workbench-ui": "github:wuguoqiang0820/workbench-ui-kit"
+    "@wgq/workbench-ui": "github:wuguoqiang0820/workbench-ui-kit#00724b4d15815248072986f591577da896f7a2df"
   },
   "engines": {
-    "dsh": "^0.3.0-rc.1"
+    "dsh": "^0.3.0-rc.1",
+    "node": ">=18.14.0"
   },
   "exports": {
     ".": "./dsh/index.js",
@@ -22,9 +23,12 @@
   },
   "files": [
     "cordis.patch.yml",
-    "dsh",
+    "dsh/index.js",
+    "dsh/client.js",
+    "dsh/icon.svg",
+    "dsh/docs",
+    "dsh/lib",
     "locale",
-    "bin",
     "README.md"
   ],
   "dsh": {

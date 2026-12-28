@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -23,15 +24,16 @@ import (
 )
 
 type Target struct {
-	Host           string
-	Port           int
-	User           string
-	Password       string
-	PrivateKey     string
-	KeyPassphrase  string
-	Timeout        time.Duration
-	Insecure       bool
-	KnownHostsPath string
+	Host            string
+	Port            int
+	User            string
+	Password        string
+	PrivateKey      string
+	KeyPassphrase   string
+	Timeout         time.Duration
+	Insecure        bool
+	AllowLocalAgent bool
+	KnownHostsPath  string
 }
 
 func (t Target) addr() string {
@@ -102,30 +104,37 @@ func Dial(ctx context.Context, t Target) (*Client, error) {
 		Timeout:         t.Timeout,
 	}
 
-	type dialResult struct {
-		c   *ssh.Client
-		err error
+	dialCtx := ctx
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		dialCtx, cancel = context.WithTimeout(ctx, t.Timeout)
+		defer cancel()
 	}
-	ch := make(chan dialResult, 1)
-	go func() {
-		c, err := ssh.Dial("tcp", t.addr(), cfg)
-		ch <- dialResult{c, err}
-	}()
-	select {
-	case <-ctx.Done():
-		go func() {
-			res := <-ch
-			if res.c != nil {
-				_ = res.c.Close()
-			}
-		}()
-		return nil, ctx.Err()
-	case res := <-ch:
-		if res.err != nil {
-			return nil, friendlyDialError(res.err, t)
+
+	rawConn, err := (&net.Dialer{Timeout: t.Timeout}).DialContext(dialCtx, "tcp", t.addr())
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
-		return &Client{ssh: res.c}, nil
+		return nil, friendlyDialError(err, t)
 	}
+	if dl, ok := dialCtx.Deadline(); ok {
+		_ = rawConn.SetDeadline(dl)
+	}
+	stopCancel := context.AfterFunc(dialCtx, func() {
+		_ = rawConn.Close()
+	})
+	cc, chans, reqs, err := ssh.NewClientConn(rawConn, t.addr(), cfg)
+	stopCancel()
+	if err != nil {
+		_ = rawConn.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, friendlyDialError(err, t)
+	}
+	_ = rawConn.SetDeadline(time.Time{})
+	return &Client{ssh: ssh.NewClient(cc, chans, reqs)}, nil
 }
 
 func friendlyDialError(err error, t Target) error {
@@ -200,14 +209,27 @@ func buildAuths(t Target) (auths []ssh.AuthMethod, closeAgent func(), err error)
 			return answers, nil
 		}))
 	}
-	if t.PrivateKey == "" {
+	// Only fall back to local ssh-agent / ~/.ssh/id_* when neither explicit PrivateKey
+	// nor explicit Password is provided AND caller explicitly opted into local agent auth.
+	if t.PrivateKey == "" && t.Password == "" && t.AllowLocalAgent {
+		seenFP := make(map[string]bool)
 		if sock := os.Getenv("SSH_AUTH_SOCK"); sock != "" {
 			if conn, dialErr := net.Dial("unix", sock); dialErr == nil {
 				closeAgent = func() { _ = conn.Close() }
 				if signers, signErr := agent.NewClient(conn).Signers(); signErr == nil && len(signers) > 0 {
-					auths = append(auths, ssh.PublicKeysCallback(func() ([]ssh.Signer, error) {
-						return signers, nil
-					}))
+					dedup := make([]ssh.Signer, 0, len(signers))
+					for _, s := range signers {
+						fp := ssh.FingerprintSHA256(s.PublicKey())
+						if !seenFP[fp] {
+							seenFP[fp] = true
+							dedup = append(dedup, s)
+						}
+					}
+					if len(dedup) > 0 {
+						auths = append(auths, ssh.PublicKeysCallback(func() ([]ssh.Signer, error) {
+							return dedup, nil
+						}))
+					}
 				}
 			}
 		}
@@ -221,6 +243,11 @@ func buildAuths(t Target) (auths []ssh.AuthMethod, closeAgent func(), err error)
 			if err != nil {
 				continue
 			}
+			fp := ssh.FingerprintSHA256(signer.PublicKey())
+			if seenFP[fp] {
+				continue
+			}
+			seenFP[fp] = true
 			auths = append(auths, ssh.PublicKeys(signer))
 		}
 	}
@@ -231,67 +258,74 @@ func hostKeyCallback(t Target) ssh.HostKeyCallback {
 	if t.Insecure {
 		return ssh.InsecureIgnoreHostKey()
 	}
-	path := t.KnownHostsPath
+	khPath := strings.TrimSpace(t.KnownHostsPath)
 	return func(hostname string, remote net.Addr, key ssh.PublicKey) error {
-		if path == "" {
+		if khPath == "" {
+			return errors.New("ssh: 未配置 known_hosts 路径且未开启 insecure，拒绝跳过主机密钥校验")
+		}
+		if err := os.MkdirAll(filepath.Dir(khPath), 0o700); err != nil {
+			return err
+		}
+		unlock, err := flock.OpenAndLock(khPath+".lock", true)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+
+		needAppend := false
+		if _, statErr := os.Stat(khPath); errors.Is(statErr, os.ErrNotExist) {
+			needAppend = true
+		} else if statErr != nil {
+			return statErr
+		} else {
+			cb, cbErr := knownhosts.New(khPath)
+			if cbErr != nil {
+				return fmt.Errorf("加载 known_hosts 失败: %w", cbErr)
+			}
+			if vErr := cb(hostname, remote, key); vErr != nil {
+				var ke *knownhosts.KeyError
+				if errors.As(vErr, &ke) && len(ke.Want) == 0 {
+					needAppend = true
+				} else {
+					return vErr
+				}
+			}
+		}
+		if !needAppend {
 			return nil
 		}
-		verify := func() error {
-			cb, err := knownhosts.New(path)
-			if err != nil {
-				var pathErr *os.PathError
-				if errors.As(err, &pathErr) || strings.Contains(err.Error(), "no entries") {
-					return nil
-				}
-				return err
-			}
-			err = cb(hostname, remote, key)
-			if err == nil {
-				return nil
-			}
-			var ke *knownhosts.KeyError
-			if errors.As(err, &ke) && len(ke.Want) == 0 {
-				return nil
-			}
-			return err
-		}
-		if err := verify(); err != nil {
-			return err
-		}
-		return appendKnownHost(path, hostname, key)
+		return appendKnownHostLocked(khPath, hostname, key)
 	}
 }
 
-func appendKnownHost(path, hostname string, key ssh.PublicKey) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	unlock, err := flock.OpenAndLock(path+".lock", true)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-
-	line := knownhosts.Line([]string{hostname}, key)
-	existing, _ := os.ReadFile(path)
+func appendKnownHostLocked(khPath, hostname string, key ssh.PublicKey) error {
+	normHost := knownhosts.Normalize(hostname)
+	line := knownhosts.Line([]string{normHost}, key)
+	existing, _ := os.ReadFile(khPath)
 	for _, l := range strings.Split(string(existing), "\n") {
 		trimmed := strings.TrimSpace(l)
-		if trimmed == line || strings.HasPrefix(trimmed, hostname+" ") {
+		if trimmed == line || strings.HasPrefix(trimmed, normHost+" ") {
 			return nil
 		}
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	f, err := os.OpenFile(khPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	_, err = f.WriteString(line + "\n")
-	return err
+	if _, err := f.WriteString(line + "\n"); err != nil {
+		return err
+	}
+	return f.Sync()
 }
 
 func (c *Client) Close() error {
-	if c.sftp != nil {
-		_ = c.sftp.Close()
+	c.mu.Lock()
+	sc := c.sftp
+	c.sftp = nil
+	c.mu.Unlock()
+	if sc != nil {
+		_ = sc.Close()
 	}
 	if c.ssh != nil {
 		return c.ssh.Close()
@@ -368,14 +402,14 @@ func (c *Client) RunSudo(ctx context.Context, cmd, password string) (Result, err
 		return Result{}, err
 	}
 	if isRoot {
-		return c.Run(ctx, "bash -lc "+ShellQuote(cmd))
+		return c.Run(ctx, "LC_ALL=C bash -c "+ShellQuote(cmd))
 	}
 
 	c.mu.Lock()
 	noPass := c.sudoNoPass
 	c.mu.Unlock()
 	if noPass == nil {
-		res, err := c.Run(ctx, "sudo -n true")
+		res, err := c.Run(ctx, "LC_ALL=C sudo -n true")
 		if err != nil {
 			return Result{}, err
 		}
@@ -387,12 +421,24 @@ func (c *Client) RunSudo(ctx context.Context, cmd, password string) (Result, err
 	}
 
 	if *noPass {
-		return c.Run(ctx, "sudo -n -- bash -lc "+ShellQuote(cmd))
+		res, err := c.Run(ctx, "LC_ALL=C sudo -n -- bash -c "+ShellQuote(cmd))
+		if err == nil && !res.OK() && LooksLikeSudoAuthError(res.Stderr) {
+			// Cached sudo timestamp expired; fall back to password prompt if provided.
+			f := false
+			c.mu.Lock()
+			c.sudoNoPass = &f
+			c.mu.Unlock()
+			if password == "" {
+				return res, ErrSudoPasswordRequired
+			}
+		} else {
+			return res, err
+		}
 	}
 	if password == "" {
 		return Result{}, ErrSudoPasswordRequired
 	}
-	res, err := c.RunInput(ctx, "sudo -S -p '' -- bash -lc "+ShellQuote(cmd), password+"\n")
+	res, err := c.RunInput(ctx, "LC_ALL=C sudo -S -p '' -- bash -c "+ShellQuote(cmd), password+"\n")
 	if err != nil {
 		return res, err
 	}
@@ -407,67 +453,114 @@ func LooksLikeSudoAuthError(stderr string) bool {
 	return strings.Contains(s, "incorrect password") ||
 		strings.Contains(s, "sorry, try again") ||
 		strings.Contains(s, "not in the sudoers") ||
-		strings.Contains(s, "a password is required")
+		strings.Contains(s, "a password is required") ||
+		strings.Contains(s, "authentication failure")
 }
 
-func (c *Client) ensureSFTP() error {
+func (c *Client) ensureSFTP() (*sftp.Client, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.sftp != nil {
-		return nil
+		return c.sftp, nil
 	}
 	sc, err := sftp.NewClient(c.ssh)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	c.sftp = sc
-	return nil
+	return sc, nil
+}
+
+// createPrivateTempFile atomically creates a 0600 file inside /tmp using umask 077 + mktemp
+// so there is zero world-readable window before writing secrets.
+func (c *Client) createPrivateTempFile(ctx context.Context) (string, func(), error) {
+	res, err := c.Run(ctx, "umask 077 && mktemp /tmp/.etdeck-XXXXXXXXXXXX")
+	if err != nil {
+		return "", func() {}, err
+	}
+	if !res.OK() {
+		return "", func() {}, fmt.Errorf("创建远端临时文件失败: %s", res.Output())
+	}
+	tmp := strings.TrimSpace(res.Stdout)
+	if !strings.HasPrefix(tmp, "/tmp/.etdeck-") || strings.ContainsAny(tmp, " \t\r\n") {
+		return "", func() {}, fmt.Errorf("远端 mktemp 返回异常路径: %q", tmp)
+	}
+	cleanup := func() {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = c.Run(cleanCtx, "rm -f "+ShellQuote(tmp))
+	}
+	return tmp, cleanup, nil
+}
+
+// WriteTempSecret writes sensitive bytes to an atomically 0600 remote temp file
+// and returns its path plus a cleanup function that removes it with a bounded timeout.
+func (c *Client) WriteTempSecret(ctx context.Context, content []byte) (string, func(), error) {
+	if err := ctx.Err(); err != nil {
+		return "", func() {}, err
+	}
+	sc, err := c.ensureSFTP()
+	if err != nil {
+		return "", func() {}, err
+	}
+	tmp, cleanup, err := c.createPrivateTempFile(ctx)
+	if err != nil {
+		return "", func() {}, err
+	}
+	f, err := sc.OpenFile(tmp, os.O_WRONLY|os.O_TRUNC)
+	if err != nil {
+		cleanup()
+		return "", func() {}, err
+	}
+	if _, err := f.Write(content); err != nil {
+		_ = f.Close()
+		cleanup()
+		return "", func() {}, err
+	}
+	if err := f.Close(); err != nil {
+		cleanup()
+		return "", func() {}, err
+	}
+	return tmp, cleanup, nil
 }
 
 // WriteFile uploads content via SFTP and installs it to remotePath with mode.
 func (c *Client) WriteFile(ctx context.Context, remotePath string, content []byte, mode os.FileMode, sudo bool, sudoPass string) error {
-	if err := c.ensureSFTP(); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if !sudo {
-		_ = c.sftp.MkdirAll(filepath.Dir(remotePath))
-		f, err := c.sftp.OpenFile(remotePath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY)
-		if err != nil {
-			return err
-		}
-		if err := f.Chmod(0o600); err != nil {
-			f.Close()
-			return err
-		}
-		if _, err := f.Write(content); err != nil {
-			f.Close()
-			return err
-		}
-		if err := f.Close(); err != nil {
-			return err
-		}
-		return c.sftp.Chmod(remotePath, mode)
-	}
-
-	tmp := fmt.Sprintf("/tmp/etdeck-%d-%s", time.Now().UnixNano(), filepath.Base(remotePath))
-	f, err := c.sftp.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY)
+	sc, err := c.ensureSFTP()
 	if err != nil {
 		return err
 	}
-	if err := f.Chmod(0o600); err != nil {
-		f.Close()
+	remoteDir := path.Dir(remotePath)
+	if !sudo {
+		tmp, cleanup, err := c.WriteTempSecret(ctx, content)
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+		if err := sc.MkdirAll(remoteDir); err != nil {
+			return err
+		}
+		cmd := fmt.Sprintf("install -m %04o %s %s", mode.Perm(), ShellQuote(tmp), ShellQuote(remotePath))
+		res, err := c.Run(ctx, "LC_ALL=C bash -c "+ShellQuote(cmd))
+		if err != nil {
+			return err
+		}
+		if !res.OK() {
+			return fmt.Errorf("install %s failed: %s", remotePath, res.Output())
+		}
+		return nil
+	}
+
+	tmp, cleanup, err := c.WriteTempSecret(ctx, content)
+	if err != nil {
 		return err
 	}
-	if _, err := f.Write(content); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	defer func() {
-		_, _ = c.Run(context.Background(), "rm -f "+ShellQuote(tmp))
-	}()
+	defer cleanup()
 	cmd := fmt.Sprintf("mkdir -p %s && install -m %04o %s %s",
-		ShellQuote(filepath.Dir(remotePath)), mode.Perm(), ShellQuote(tmp), ShellQuote(remotePath))
+		ShellQuote(remoteDir), mode.Perm(), ShellQuote(tmp), ShellQuote(remotePath))
 	res, err := c.RunSudo(ctx, cmd, sudoPass)
 	if err != nil {
 		return err
@@ -480,7 +573,11 @@ func (c *Client) WriteFile(ctx context.Context, remotePath string, content []byt
 
 // UploadFile streams a local file via SFTP and installs it to remotePath with sudo.
 func (c *Client) UploadFile(ctx context.Context, localPath, remotePath string, mode os.FileMode, sudoPass string) error {
-	if err := c.ensureSFTP(); err != nil {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	sc, err := c.ensureSFTP()
+	if err != nil {
 		return err
 	}
 	src, err := os.Open(localPath)
@@ -489,27 +586,25 @@ func (c *Client) UploadFile(ctx context.Context, localPath, remotePath string, m
 	}
 	defer src.Close()
 
-	tmp := fmt.Sprintf("/tmp/etdeck-%d-%s", time.Now().UnixNano(), filepath.Base(remotePath))
-	dst, err := c.sftp.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY)
+	tmp, cleanup, err := c.createPrivateTempFile(ctx)
 	if err != nil {
 		return err
 	}
-	if err := dst.Chmod(0o600); err != nil {
-		dst.Close()
+	defer cleanup()
+
+	dst, err := sc.OpenFile(tmp, os.O_WRONLY|os.O_TRUNC)
+	if err != nil {
 		return err
 	}
 	if _, err := io.Copy(dst, src); err != nil {
-		dst.Close()
+		_ = dst.Close()
 		return err
 	}
 	if err := dst.Close(); err != nil {
 		return err
 	}
-	defer func() {
-		_, _ = c.Run(context.Background(), "rm -f "+ShellQuote(tmp))
-	}()
 	cmd := fmt.Sprintf("mkdir -p %s && install -m %04o %s %s",
-		ShellQuote(filepath.Dir(remotePath)), mode.Perm(), ShellQuote(tmp), ShellQuote(remotePath))
+		ShellQuote(path.Dir(remotePath)), mode.Perm(), ShellQuote(tmp), ShellQuote(remotePath))
 	res, err := c.RunSudo(ctx, cmd, sudoPass)
 	if err != nil {
 		return err
@@ -521,6 +616,9 @@ func (c *Client) UploadFile(ctx context.Context, localPath, remotePath string, m
 }
 
 func (c *Client) ReadFile(ctx context.Context, remotePath string, sudo bool, sudoPass string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if sudo {
 		res, err := c.RunSudo(ctx, "cat "+ShellQuote(remotePath), sudoPass)
 		if err != nil {
@@ -531,10 +629,11 @@ func (c *Client) ReadFile(ctx context.Context, remotePath string, sudo bool, sud
 		}
 		return res.Stdout, nil
 	}
-	if err := c.ensureSFTP(); err != nil {
+	sc, err := c.ensureSFTP()
+	if err != nil {
 		return "", err
 	}
-	f, err := c.sftp.Open(remotePath)
+	f, err := sc.Open(remotePath)
 	if err != nil {
 		return "", err
 	}

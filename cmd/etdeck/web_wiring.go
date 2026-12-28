@@ -7,6 +7,6 @@ import (
 	"wgq-easytier/internal/web"
 )
 
-func newWebHandler(a *app.App) http.Handler {
-	return web.NewServer(a)
+func newWebHandler(a *app.App, allowRemote bool) http.Handler {
+	return web.NewServerWithOptions(a, allowRemote)
 }

@@ -6,9 +6,35 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 )
+
+var validVersionRe = regexp.MustCompile(`^[0-9]+(\.[0-9]+)*([A-Za-z0-9._-]{0,32})?$`)
+
+// ValidateVersion validates an EasyTier version string against path traversal and control characters.
+func ValidateVersion(version string) (string, error) {
+	v := strings.TrimPrefix(strings.TrimSpace(version), "v")
+	if v == "" {
+		return DefaultVersion, nil
+	}
+	if strings.Contains(v, "..") || strings.ContainsAny(v, `/\`) || !validVersionRe.MatchString(v) {
+		return "", fmt.Errorf("无效的 EasyTier 版本号: %q", version)
+	}
+	return v, nil
+}
+
+func isRegularExecutable(path string, targetGOOS string) bool {
+	st, err := os.Stat(path)
+	if err != nil || !st.Mode().IsRegular() {
+		return false
+	}
+	if targetGOOS != "windows" && runtime.GOOS != "windows" && (st.Mode().Perm()&0o111) == 0 {
+		return false
+	}
+	return true
+}
 
 type BinaryPair struct {
 	CorePath string `json:"corePath"`
@@ -44,16 +70,18 @@ func BundledDirCandidates() []string {
 	if home := strings.TrimSpace(os.Getenv("ETDECK_HOME")); home != "" {
 		add(filepath.Join(home, "bundled"))
 	}
-	add(filepath.Join("bin", "bundled"))
+	if strings.TrimSpace(os.Getenv("ETDECK_ALLOW_CWD_BIN")) == "1" {
+		add(filepath.Join("bin", "bundled"))
+	}
 	return dirs
 }
 
 // FindBundledBinaries locates easytier-core (and optional easytier-cli) bundled inside the plugin
 // for the requested target goos/goarch. Never performs network downloads.
 func FindBundledBinaries(goos, goarch, version string) (BinaryPair, bool) {
-	v := strings.TrimPrefix(strings.TrimSpace(version), "v")
-	if v == "" {
-		v = DefaultVersion
+	v, err := ValidateVersion(version)
+	if err != nil {
+		return BinaryPair{}, false
 	}
 	ext := ""
 	if goos == "windows" {
@@ -63,9 +91,9 @@ func FindBundledBinaries(goos, goarch, version string) (BinaryPair, bool) {
 	for _, root := range BundledDirCandidates() {
 		dir := filepath.Join(root, targetSubdir)
 		core := filepath.Join(dir, "easytier-core"+ext)
-		if st, err := os.Stat(core); err == nil && !st.IsDir() {
+		if isRegularExecutable(core, goos) {
 			cli := filepath.Join(dir, "easytier-cli"+ext)
-			if st2, err2 := os.Stat(cli); err2 != nil || st2.IsDir() {
+			if !isRegularExecutable(cli, goos) {
 				cli = ""
 			}
 			return BinaryPair{CorePath: core, CLIPath: cli, Version: v}, true
@@ -83,30 +111,30 @@ func FindBundledHubBinary(goos, goarch string) (string, bool) {
 	targetSubdir := fmt.Sprintf("%s-%s", goos, goarch)
 	for _, root := range BundledDirCandidates() {
 		cand := filepath.Join(root, targetSubdir, "etdeck"+ext)
-		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+		if isRegularExecutable(cand, goos) {
 			return cand, true
 		}
 	}
 	return "", false
 }
 
-// FindLocalBinaries checks explicit env overrides, plugin-bundled binaries, local cache, ./bin, and PATH.
+// FindLocalBinaries checks explicit env overrides, plugin-bundled binaries, local cache, exe dir, and PATH.
 func FindLocalBinaries(cacheDir, version string) (BinaryPair, bool) {
 	ext := ""
 	if runtime.GOOS == "windows" {
 		ext = ".exe"
 	}
-	v := strings.TrimPrefix(strings.TrimSpace(version), "v")
-	if v == "" {
-		v = DefaultVersion
+	v, err := ValidateVersion(version)
+	if err != nil {
+		return BinaryPair{}, false
 	}
 
 	if envCore := strings.TrimSpace(os.Getenv("ETDECK_EASYTIER_CORE")); envCore != "" {
-		if st, err := os.Stat(envCore); err == nil && !st.IsDir() {
+		if isRegularExecutable(envCore, runtime.GOOS) {
 			cli := strings.TrimSpace(os.Getenv("ETDECK_EASYTIER_CLI"))
 			if cli == "" {
 				cli = filepath.Join(filepath.Dir(envCore), "easytier-cli"+ext)
-				if st2, err2 := os.Stat(cli); err2 != nil || st2.IsDir() {
+				if !isRegularExecutable(cli, runtime.GOOS) {
 					cli = ""
 				}
 			}
@@ -127,13 +155,16 @@ func FindLocalBinaries(cacheDir, version string) (BinaryPair, bool) {
 	if exe, err := os.Executable(); err == nil {
 		candidates = append(candidates, filepath.Dir(exe))
 	}
-	candidates = append(candidates, "./bin", "/usr/local/bin", "/opt/wgq-easytier/bin")
+	if strings.TrimSpace(os.Getenv("ETDECK_ALLOW_CWD_BIN")) == "1" {
+		candidates = append(candidates, "./bin")
+	}
+	candidates = append(candidates, "/usr/local/bin", "/opt/wgq-easytier/bin")
 
 	for _, dir := range candidates {
 		core := filepath.Join(dir, "easytier-core"+ext)
-		if st, err := os.Stat(core); err == nil && !st.IsDir() {
+		if isRegularExecutable(core, runtime.GOOS) {
 			cli := filepath.Join(dir, "easytier-cli"+ext)
-			if st2, err2 := os.Stat(cli); err2 != nil || st2.IsDir() {
+			if !isRegularExecutable(cli, runtime.GOOS) {
 				cli = ""
 			}
 			return BinaryPair{CorePath: core, CLIPath: cli, Version: v}, true
@@ -149,6 +180,9 @@ func FindLocalBinaries(cacheDir, version string) (BinaryPair, bool) {
 
 // EnsureLocalBinaries resolves local/bundled binaries without performing runtime downloads.
 func EnsureLocalBinaries(ctx context.Context, cacheDir, version, mirrorURL string) (BinaryPair, error) {
+	if _, err := ValidateVersion(version); err != nil {
+		return BinaryPair{}, err
+	}
 	if pair, ok := FindLocalBinaries(cacheDir, version); ok {
 		return pair, nil
 	}
@@ -158,9 +192,9 @@ func EnsureLocalBinaries(ctx context.Context, cacheDir, version, mirrorURL strin
 // EnsureTargetBinaries resolves easytier-core and easytier-cli for target goos/goarch
 // strictly from plugin-bundled assets (or existing local cache), without downloading at runtime.
 func EnsureTargetBinaries(_ context.Context, cacheDir, version, goos, goarch, _ string) (BinaryPair, error) {
-	v := strings.TrimPrefix(strings.TrimSpace(version), "v")
-	if v == "" {
-		v = DefaultVersion
+	v, err := ValidateVersion(version)
+	if err != nil {
+		return BinaryPair{}, err
 	}
 	ext := ""
 	if goos == "windows" {
@@ -176,9 +210,9 @@ func EnsureTargetBinaries(_ context.Context, cacheDir, version, goos, goarch, _ 
 	if cacheDir != "" {
 		targetDir := filepath.Join(cacheDir, "easytier", fmt.Sprintf("v%s-%s-%s", v, goos, goarch))
 		corePath := filepath.Join(targetDir, "easytier-core"+ext)
-		if st1, err1 := os.Stat(corePath); err1 == nil && !st1.IsDir() {
+		if isRegularExecutable(corePath, goos) {
 			cliPath := filepath.Join(targetDir, "easytier-cli"+ext)
-			if st2, err2 := os.Stat(cliPath); err2 != nil || st2.IsDir() {
+			if !isRegularExecutable(cliPath, goos) {
 				cliPath = ""
 			}
 			return BinaryPair{CorePath: corePath, CLIPath: cliPath, Version: v}, nil

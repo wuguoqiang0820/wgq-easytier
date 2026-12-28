@@ -10,6 +10,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
@@ -17,6 +18,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"wgq-easytier/internal/atomicfile"
 )
 
 func NormalizeFingerprint(fp string) string {
@@ -37,10 +40,41 @@ func CertFingerprint(rawDER []byte) string {
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
+// CertFingerprintFromFile parses the first PEM certificate block in certPath and returns its SHA-256 fingerprint.
+func CertFingerprintFromFile(certPath string) (string, error) {
+	raw, err := os.ReadFile(certPath)
+	if err != nil {
+		return "", err
+	}
+	for len(raw) > 0 {
+		var blk *pem.Block
+		blk, raw = pem.Decode(raw)
+		if blk == nil {
+			break
+		}
+		if blk.Type == "CERTIFICATE" && len(blk.Bytes) > 0 {
+			return CertFingerprint(blk.Bytes), nil
+		}
+	}
+	return "", errors.New("未在证书文件中找到有效的 PEM CERTIFICATE")
+}
+
 func EnsureTLSCert(certPath, keyPath, hostHint string) (tls.Certificate, string, error) {
-	if cert, err := tls.LoadX509KeyPair(certPath, keyPath); err == nil && len(cert.Certificate) > 0 {
+	_, certErr := os.Stat(certPath)
+	_, keyErr := os.Stat(keyPath)
+	bothMissing := errors.Is(certErr, os.ErrNotExist) && errors.Is(keyErr, os.ErrNotExist)
+	if !bothMissing {
+		cert, err := tls.LoadX509KeyPair(certPath, keyPath)
+		if err != nil {
+			return tls.Certificate{}, "", fmt.Errorf("加载已有 TLS 证书/私钥失败（拒绝静默覆盖）: %w", err)
+		}
+		if len(cert.Certificate) == 0 {
+			return tls.Certificate{}, "", errors.New("已有 TLS 证书链为空")
+		}
 		fp := CertFingerprint(cert.Certificate[0])
-		_ = os.WriteFile(filepath.Join(filepath.Dir(certPath), "tls.fingerprint"), []byte(fp+"\n"), 0o644)
+		if err := atomicfile.WriteFile(filepath.Join(filepath.Dir(certPath), "tls.fingerprint"), []byte(fp+"\n"), 0o644); err != nil {
+			return tls.Certificate{}, "", err
+		}
 		return cert, fp, nil
 	}
 
@@ -101,10 +135,10 @@ func EnsureTLSCert(certPath, keyPath, hostHint string) (tls.Certificate, string,
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
 
-	if err := os.WriteFile(certPath, certPEM, 0o644); err != nil {
+	if err := atomicfile.WriteFile(certPath, certPEM, 0o644); err != nil {
 		return tls.Certificate{}, "", err
 	}
-	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
+	if err := atomicfile.WriteFile(keyPath, keyPEM, 0o600); err != nil {
 		return tls.Certificate{}, "", err
 	}
 	cert, err := tls.X509KeyPair(certPEM, keyPEM)
@@ -112,6 +146,8 @@ func EnsureTLSCert(certPath, keyPath, hostHint string) (tls.Certificate, string,
 		return tls.Certificate{}, "", err
 	}
 	fp := CertFingerprint(der)
-	_ = os.WriteFile(filepath.Join(filepath.Dir(certPath), "tls.fingerprint"), []byte(fp+"\n"), 0o644)
+	if err := atomicfile.WriteFile(filepath.Join(filepath.Dir(certPath), "tls.fingerprint"), []byte(fp+"\n"), 0o644); err != nil {
+		return tls.Certificate{}, "", err
+	}
 	return cert, fp, nil
 }

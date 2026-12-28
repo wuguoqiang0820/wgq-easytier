@@ -439,8 +439,12 @@ func decryptPKCS8(der []byte, passphrase string) ([]byte, error) {
 	if rest, err := asn1.Unmarshal(params.Encryption.Parameters.FullBytes, &iv); err != nil || len(rest) > 0 {
 		return nil, errors.New("IV 无法解析")
 	}
+	const maxPBKDF2Iterations = 10_000_000
 	if len(iv) != blockSize || len(kdf.Salt) == 0 || kdf.Iterations < 1 {
 		return nil, errors.New("PBES2 参数不完整")
+	}
+	if kdf.Iterations > maxPBKDF2Iterations {
+		return nil, fmt.Errorf("PBKDF2 迭代次数过高（%d > %d），已拒绝以防 CPU 拒绝服务", kdf.Iterations, maxPBKDF2Iterations)
 	}
 	key, err := pbkdf2.Key(newHash, passphrase, kdf.Salt, kdf.Iterations, keyLen)
 	if err != nil {

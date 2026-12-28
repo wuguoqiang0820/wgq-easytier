@@ -88,3 +88,46 @@ func TestNormalizeSocks5Proxy(t *testing.T) {
 		}
 	}
 }
+
+func TestTOMLEscapingValidationAndVersionChecks(t *testing.T) {
+	// Control chars must emit valid TOML \u00XX escapes (never Go-only \a, \v, \xNN)
+	rendered := RenderServerTOML(ServerConfig{
+		NetworkName:   "net\x07\x0bname",
+		NetworkSecret: "sec",
+	})
+	if strings.Contains(rendered, `\a`) || strings.Contains(rendered, `\v`) || strings.Contains(rendered, `\x`) {
+		t.Fatalf("invalid Go-only escape in TOML:\n%s", rendered)
+	}
+	if err := ValidateServerTOML(rendered); err != nil {
+		t.Fatalf("ValidateServerTOML failed on rendered config: %v", err)
+	}
+
+	// Commented-out [network_identity] must NOT pass validation
+	if err := ValidateServerTOML("# [network_identity]\n# network_name = \"x\"\n"); err == nil {
+		t.Fatalf("expected commented TOML to fail validation")
+	}
+	// Broken unclosed quote must fail validation
+	if err := ValidateServerTOML("[network_identity]\nnetwork_name = \"unclosed\n"); err == nil {
+		t.Fatalf("expected unclosed string TOML to fail validation")
+	}
+
+	// IPv6 bracket normalization in BuildPeerURIs
+	uris := BuildPeerURIs("[2001:db8::1]", []string{"tcp://0.0.0.0:11010"})
+	if len(uris) != 1 || uris[0] != "tcp://[2001:db8::1]:11010" {
+		t.Fatalf("unexpected IPv6 peer URI: %v", uris)
+	}
+
+	// Port forward validation
+	if _, err := ValidatePortForward(PortForward{Proto: "icmp", BindAddr: "127.0.0.1:80", DstAddr: "10.0.0.2:80"}); err == nil {
+		t.Fatalf("expected invalid proto rejected")
+	}
+	if _, err := ValidatePortForward(PortForward{Proto: "tcp", BindAddr: "127.0.0.1:99999", DstAddr: "10.0.0.2:80"}); err == nil {
+		t.Fatalf("expected out-of-range port rejected")
+	}
+
+	// Binary version traversal guard
+	if _, err := ValidateVersion("../../evil"); err == nil {
+		t.Fatalf("expected traversal version rejected")
+	}
+}
+

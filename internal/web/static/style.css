@@ -21,6 +21,7 @@ html, body {
 
 .et-subpane { display: none; }
 .et-subpane.is-active { display: block; }
+.et-subpane.is-active.wb-stack { display: flex; }
 
 .et-admin-sub { display: none; }
 .et-admin-sub.is-active { display: block; }

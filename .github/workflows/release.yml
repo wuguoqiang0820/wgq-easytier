@@ -7,26 +7,54 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.1.0)'
+        description: 'Release tag (e.g. v0.2.2)'
         required: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build-and-release:
+  test-and-build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      release_tag: ${{ steps.resolve_tag.outputs.tag }}
     steps:
+      - name: Validate release tag
+        id: resolve_tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          TAG="${INPUT_TAG:-$REF_NAME}"
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$'; then
+            echo "ERROR: invalid release tag: $TAG" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
 
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
 
-      - name: Run Go unit tests
-        run: go test ./...
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Run Go unit tests with race detector
+        run: go test -race ./...
+
+      - name: Run DSH plugin unit tests
+        run: node --test dsh/tests/plugin.test.mjs
 
       - name: Build cross-platform etdeck & EasyTier offline bundles
         run: ./scripts/build-all.sh dist
@@ -36,16 +64,56 @@ jobs:
           cd dist
           sha256sum -c SHA256SUMS.txt
 
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
         with:
-          tag_name: ${{ inputs.tag || github.ref_name }}
-          generate_release_notes: true
-          files: |
+          name: release-dist
+          path: |
             dist/etdeck-linux-amd64
             dist/etdeck-linux-arm64
+            dist/etdeck-darwin-amd64
+            dist/etdeck-darwin-arm64
             dist/etdeck-windows-amd64.exe
             dist/etdeck-bundle-linux-amd64.tar.gz
             dist/etdeck-bundle-linux-arm64.tar.gz
+            dist/etdeck-bundle-darwin-amd64.tar.gz
+            dist/etdeck-bundle-darwin-arm64.tar.gz
+            dist/etdeck-bundle-windows-amd64.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  publish:
+    needs: test-and-build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: dist
+
+      - name: Verify checksums before publish
+        run: |
+          cd dist
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.test-and-build.outputs.release_tag }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/etdeck-linux-amd64
+            dist/etdeck-linux-arm64
+            dist/etdeck-darwin-amd64
+            dist/etdeck-darwin-arm64
+            dist/etdeck-windows-amd64.exe
+            dist/etdeck-bundle-linux-amd64.tar.gz
+            dist/etdeck-bundle-linux-arm64.tar.gz
+            dist/etdeck-bundle-darwin-amd64.tar.gz
+            dist/etdeck-bundle-darwin-arm64.tar.gz
             dist/etdeck-bundle-windows-amd64.zip
             dist/SHA256SUMS.txt

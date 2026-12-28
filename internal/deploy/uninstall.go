@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"strings"
 
-	"wgq-easytier/internal/hub"
 	"wgq-easytier/internal/sshx"
 	"wgq-easytier/internal/store"
 )
@@ -21,12 +20,14 @@ func UninstallRemote(ctx context.Context, st *store.Store, req UninstallRequest)
 	if err := req.SSHParams.normalize(); err != nil {
 		return "", err
 	}
-	dir := strings.TrimSpace(req.InstallDir)
-	if dir == "" {
-		dir = hub.DefaultInstallDir
+	dir, err := ValidateRemoteInstallDir(req.InstallDir)
+	if err != nil {
+		return "", fmt.Errorf("拒绝删除不安全的安装路径: %w", err)
 	}
-	if dir == "/" || dir == "/opt" || dir == "/usr" || dir == "/etc" || dir == "/root" {
-		return "", fmt.Errorf("拒绝删除危险路径: %s", dir)
+	for _, forbiddenPrefix := range []string{"/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/root", "/run", "/sbin", "/sys", "/usr"} {
+		if dir == forbiddenPrefix || strings.HasPrefix(dir, forbiddenPrefix+"/") {
+			return "", fmt.Errorf("拒绝删除系统目录路径: %s", dir)
+		}
 	}
 
 	sshc, err := dialSSH(ctx, st, req.SSHParams)
@@ -35,15 +36,28 @@ func UninstallRemote(ctx context.Context, st *store.Store, req UninstallRequest)
 	}
 	defer sshc.Close()
 
+	// Verify target directory is a real directory (not symlink) containing wgq-easytier markers before rm -rf.
+	quotedDir := sshx.ShellQuote(dir)
 	cmd := fmt.Sprintf(`
 set -e
 systemctl disable --now easytier-hub.service 2>/dev/null || true
 systemctl disable --now easytier-server.service 2>/dev/null || true
 rm -f /etc/systemd/system/easytier-hub.service /etc/systemd/system/easytier-server.service
 systemctl daemon-reload || true
-rm -rf %s
+if [ -e %s ]; then
+  if [ -L %s ] || [ ! -d %s ]; then
+    echo "refusing to remove non-directory or symlink: %s" >&2
+    exit 1
+  fi
+  if [ -f %s/hub.json ] || [ -f %s/easytier-server.toml ] || [ -x %s/bin/etdeck ]; then
+    rm -rf -- %s
+  else
+    echo "refusing to remove directory without wgq-easytier installation markers: %s" >&2
+    exit 1
+  fi
+fi
 echo "uninstalled"
-`, sshx.ShellQuote(dir))
+`, quotedDir, quotedDir, quotedDir, dir, quotedDir, quotedDir, quotedDir, quotedDir, dir)
 
 	res, err := sshc.RunSudo(ctx, cmd, req.SudoPassword)
 	if err != nil {

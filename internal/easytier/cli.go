@@ -74,30 +74,36 @@ func InspectMesh(ctx context.Context, cliBin, rpcPortal string) MeshTopology {
 		return topo
 	}
 	var rawPeers []map[string]any
-	if err := json.Unmarshal(peerOut, &rawPeers); err == nil {
-		topo.RawPeers = rawPeers
-		for _, item := range rawPeers {
-			cost := firstString(item, "cost", "Cost")
-			p := PeerStatus{
-				IPv4:        firstString(item, "ipv4", "IPv4"),
-				Hostname:    firstString(item, "hostname", "Hostname"),
-				Cost:        cost,
-				LatencyMs:   firstString(item, "lat_ms", "latency", "Latency"),
-				LossRate:    firstString(item, "loss_rate", "loss"),
-				RxBytes:     firstString(item, "rx_bytes", "rx"),
-				TxBytes:     firstString(item, "tx_bytes", "tx"),
-				TunnelProto: firstString(item, "tunnel_proto", "proto"),
-				NatType:     firstString(item, "nat_type", "nat"),
-				Version:     firstString(item, "version"),
-				IsDirectP2P: strings.EqualFold(strings.TrimSpace(cost), "p2p") || strings.EqualFold(strings.TrimSpace(cost), "local"),
-			}
-			topo.Peers = append(topo.Peers, p)
+	if err := json.Unmarshal(peerOut, &rawPeers); err != nil {
+		topo.Error = fmt.Sprintf("解析 easytier-cli peer JSON 失败: %v", err)
+		return topo
+	}
+	topo.RawPeers = rawPeers
+	for _, item := range rawPeers {
+		cost := firstString(item, "cost", "Cost")
+		p := PeerStatus{
+			IPv4:        firstString(item, "ipv4", "IPv4"),
+			Hostname:    firstString(item, "hostname", "Hostname"),
+			Cost:        cost,
+			LatencyMs:   firstString(item, "lat_ms", "latency", "Latency"),
+			LossRate:    firstString(item, "loss_rate", "loss"),
+			RxBytes:     firstString(item, "rx_bytes", "rx"),
+			TxBytes:     firstString(item, "tx_bytes", "tx"),
+			TunnelProto: firstString(item, "tunnel_proto", "proto"),
+			NatType:     firstString(item, "nat_type", "nat"),
+			Version:     firstString(item, "version"),
+			IsDirectP2P: strings.EqualFold(strings.TrimSpace(cost), "p2p") || strings.EqualFold(strings.TrimSpace(cost), "local"),
 		}
+		topo.Peers = append(topo.Peers, p)
 	}
 
 	if routeOut, err := runCLIJSON(ctx, cliBin, rpcPortal, "route"); err == nil {
 		var rawRoutes []map[string]any
-		if json.Unmarshal(routeOut, &rawRoutes) == nil {
+		if err := json.Unmarshal(routeOut, &rawRoutes); err != nil {
+			if topo.Error == "" {
+				topo.Error = fmt.Sprintf("解析 easytier-cli route JSON 失败: %v", err)
+			}
+		} else {
 			for _, item := range rawRoutes {
 				topo.Routes = append(topo.Routes, RouteStatus{
 					IPv4:        firstString(item, "ipv4", "IPv4"),

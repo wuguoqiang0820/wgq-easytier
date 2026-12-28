@@ -4,6 +4,14 @@ const state = {
   items: [],
   selectedId: '',
   liveFlow: true,
+  topoReqId: 0,
+  topoController: null,
+  topoInFlight: false,
+  adminReqId: 0,
+  adminController: null,
+  adminLogsReqId: 0,
+  pollTimer: null,
+  actionTimers: new Set(),
 };
 
 const $ = (s) => document.querySelector(s);
@@ -23,10 +31,29 @@ function toast(msg, isErr = false) {
   toast._t = setTimeout(() => el.classList.add('wb-hidden'), 4200);
 }
 
+function readCsrfCookie() {
+  const parts = String(document.cookie || '').split(';');
+  for (const part of parts) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    if (part.slice(0, idx).trim() === 'etdeck_csrf') {
+      return decodeURIComponent(part.slice(idx + 1).trim());
+    }
+  }
+  return '';
+}
+
 async function api(path, opts = {}) {
+  const csrf = readCsrfCookie();
+  const headers = {
+    'Content-Type': 'application/json',
+    ...(csrf ? { 'X-Etdeck-CSRF': csrf } : {}),
+    ...(opts.headers || {}),
+  };
   const res = await fetch(path, {
-    headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+    credentials: 'same-origin',
     ...opts,
+    headers,
   });
   const json = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
   if (!res.ok || !json.ok) throw new Error(json.error || `HTTP ${res.status}`);
@@ -35,6 +62,111 @@ async function api(path, opts = {}) {
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+async function copyToClipboard(val) {
+  const clean = String(val || '').trim();
+  if (!clean || clean === '-') return;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(clean);
+    } else {
+      const ta = document.createElement('textarea');
+      ta.value = clean;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+    }
+    toast(`已复制 ${clean}`);
+  } catch {
+    toast(`请手动复制: ${clean}`, true);
+  }
+}
+
+function formatLocalTime(iso) {
+  if (!iso) return '离线';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '离线';
+  const pad = (n) => String(n).padStart(2, '0');
+  return `上次在线 ${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function scheduleActionTimer(fn, ms) {
+  const t = setTimeout(() => {
+    state.actionTimers.delete(t);
+    fn();
+  }, ms);
+  state.actionTimers.add(t);
+}
+
+function clearActionTimers() {
+  for (const t of state.actionTimers) clearTimeout(t);
+  state.actionTimers.clear();
+}
+
+function parseForwardLine(line, lineNo) {
+  const rawParts = line.split(',');
+  if (rawParts.length < 3) {
+    throw new Error(`第 ${lineNo} 行转发格式无效，应为 proto,bindAddr,dstAddr[,comment]`);
+  }
+  const proto = rawParts[0].trim().toLowerCase() || 'tcp';
+  const bindAddr = rawParts[1].trim();
+  const dstAddr = rawParts[2].trim();
+  const comment = rawParts.slice(3).join(',').trim();
+  if (proto !== 'tcp' && proto !== 'udp') {
+    throw new Error(`第 ${lineNo} 行协议无效 (${proto})，仅支持 tcp 或 udp`);
+  }
+  for (const [label, addr] of [['本地监听地址', bindAddr], ['目标地址', dstAddr]]) {
+    const idx = addr.lastIndexOf(':');
+    const host = idx > 0 ? addr.slice(0, idx).trim() : '';
+    const portStr = idx > 0 ? addr.slice(idx + 1).trim() : '';
+    const port = Number(portStr);
+    if (!host || !/^\d+$/.test(portStr) || !Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error(`第 ${lineNo} 行${label}无效 (${addr})，需为 host:port 且端口 1-65535`);
+    }
+  }
+  return { proto, bindAddr, dstAddr, comment };
+}
+
+function validateHostPort(addr, label) {
+  const s = String(addr || '').trim();
+  const idx = s.lastIndexOf(':');
+  const host = idx > 0 ? s.slice(0, idx).trim() : '';
+  const portStr = idx > 0 ? s.slice(idx + 1).trim() : '';
+  const port = Number(portStr);
+  if (!host || !/^\d+$/.test(portStr) || !Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`${label}格式无效（需为 host:port 且端口 1-65535）: ${s}`);
+  }
+}
+
+function cidrHostBounds(cidr) {
+  const m = String(cidr || '10.144.0.0/24').trim().match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)\/(\d+)$/);
+  if (!m) return { mask: 24, maxHost: 254 };
+  const mask = Number(m[5]);
+  if (mask < 16 || mask > 30) return { mask: 24, maxHost: 254 };
+  const size = 1 << (32 - mask);
+  return { mask, maxHost: size - 2 };
+}
+
+function notifyPrefsResult(res, okMsg) {
+  if (res?.reloadError) {
+    toast(`配置已保存，但热重载失败: ${res.reloadError}`, true);
+  } else {
+    toast(okMsg);
+  }
+}
+
+async function withBtnBusy(btn, fn) {
+  if (!btn || btn.disabled) return;
+  btn.disabled = true;
+  try {
+    return await fn();
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 // Sync styled workbench switches with hidden checkboxes
@@ -56,6 +188,7 @@ function switchTab(name) {
   $$('.wb-seg-tab').forEach((b) => b.classList.toggle('is-active', b.dataset.tab === name));
   $$('.et-pane').forEach((p) => p.classList.toggle('is-active', p.id === `pane-${name}`));
   if (name === 'admin') loadAdminView();
+  if (name === 'mesh') scheduleLivePoll(100);
 }
 $$('.wb-seg-tab').forEach((b) => b.addEventListener('click', () => switchTab(b.dataset.tab)));
 
@@ -64,6 +197,7 @@ $$('[data-mesh-sub]').forEach((b) => {
   b.addEventListener('click', () => {
     $$('[data-mesh-sub]').forEach((x) => x.classList.toggle('is-active', x === b));
     $$('.et-subpane').forEach((p) => p.classList.toggle('is-active', p.id === `mesh-sub-${b.dataset.meshSub}`));
+    if (b.dataset.meshSub === 'topo') scheduleLivePoll(100);
   });
 });
 
@@ -86,16 +220,65 @@ $('#btn-close-login').addEventListener('click', closeLogin);
 $('#btn-cancel-login').addEventListener('click', closeLogin);
 $('#login-modal').addEventListener('click', (e) => { if (e.target === e.currentTarget) closeLogin(); });
 
+// Change Password Modal
+const openChpw = () => {
+  const item = currentItem();
+  if (!item || !item.server.loggedIn) {
+    toast('当前服务器未登录', true);
+    return;
+  }
+  $('#chpw-form').reset();
+  $('#chpw-modal').classList.remove('wb-hidden');
+};
+const closeChpw = () => $('#chpw-modal').classList.add('wb-hidden');
+$('#btn-open-chpw')?.addEventListener('click', openChpw);
+$('#btn-close-chpw')?.addEventListener('click', closeChpw);
+$('#btn-cancel-chpw')?.addEventListener('click', closeChpw);
+$('#chpw-modal')?.addEventListener('click', (e) => { if (e.target === e.currentTarget) closeChpw(); });
+
 function currentItem() {
   return state.items.find((x) => x.server.id === state.selectedId) || state.items[0] || null;
 }
 
+function resetTopologyView() {
+  $('#stat-peers').textContent = '0';
+  $('#stat-p2p').textContent = '0 / 0';
+  $('#hero-peer-val').textContent = '0 节点';
+  $('#hero-p2p-badge').textContent = 'P2P 0';
+  const wrap = $('#mesh-flow-diagram');
+  if (wrap) wrap.innerHTML = '';
+  const tbody = $('#topo-tbody');
+  if (tbody) tbody.innerHTML = '<tr><td colspan="7" class="wb-center wb-muted">正在加载拓扑...</td></tr>';
+  const logsEl = $('#local-logs');
+  if (logsEl) logsEl.textContent = '正在加载日志...';
+}
+
+function resetAdminViewDOM() {
+  $('#admin-banner-title').textContent = '管理员控制台';
+  $('#admin-svc-state').textContent = '-';
+  $('#admin-banner-sub').textContent = '-';
+  const f = $('#admin-config-form');
+  if (f) f.reset();
+  const raw = $('#raw-toml-editor');
+  if (raw) raw.value = '';
+  const tbody = $('#admin-users-tbody');
+  if (tbody) tbody.innerHTML = '';
+  const logs = $('#admin-server-logs');
+  if (logs) logs.textContent = '点击「刷新」加载远端日志。';
+}
+
 async function refreshServers() {
+  const prevId = state.selectedId;
   const data = await api('/api/v1/servers');
   state.items = data.items || [];
   if (!state.selectedId && state.items.length) state.selectedId = state.items[0].server.id;
   if (state.selectedId && !state.items.some((x) => x.server.id === state.selectedId)) {
     state.selectedId = state.items[0]?.server.id || '';
+  }
+  if (prevId !== state.selectedId) {
+    clearActionTimers();
+    resetTopologyView();
+    resetAdminViewDOM();
   }
   renderOverview();
   renderServerCards();
@@ -111,6 +294,10 @@ function renderOverview() {
   $('#hero-mesh-dot').className = `wb-dot ${running > 0 ? 'is-ok is-pulse' : 'is-subtle'}`;
   $('#hero-mesh-val').textContent = running > 0 ? `${running} 在线` : '未加入';
   $('#hero-mesh-sub').textContent = cur?.server.networkName || '支持 TUN 全网 / No-TUN 转发';
+  if (!cur) {
+    $('#hero-peer-val').textContent = '0 节点';
+    $('#hero-p2p-badge').textContent = 'P2P 0';
+  }
 }
 
 function renderServerCards() {
@@ -144,11 +331,16 @@ function renderServerCards() {
       </div>
     `;
     card.addEventListener('click', () => {
+      if (state.selectedId === s.id) return;
       state.selectedId = s.id;
+      clearActionTimers();
+      resetTopologyView();
+      resetAdminViewDOM();
       renderOverview();
       renderServerCards();
       renderActivePanel();
       refreshTopology();
+      if ($('#pane-admin')?.classList.contains('is-active')) loadAdminView();
     });
     grid.appendChild(card);
   }
@@ -178,8 +370,11 @@ function renderActivePanel() {
   $('#active-meta').textContent = metaParts.join(' · ');
   $('#stat-net').textContent = s.networkName || '-';
   $('#stat-vip').textContent = s.assignedIpv4 || 'DHCP';
-  $('#btn-join-mesh').classList.toggle('wb-hidden', Boolean(r.running));
+  const joinBtn = $('#btn-join-mesh');
+  joinBtn.classList.toggle('wb-hidden', Boolean(r.running));
+  joinBtn.disabled = !s.loggedIn;
   $('#btn-leave-mesh').classList.toggle('wb-hidden', !r.running);
+  if ($('#btn-open-chpw')) $('#btn-open-chpw').disabled = !s.loggedIn;
 
   const pf = $('#prefs-form');
   pf.localNoTun.checked = Boolean(s.localNoTun);
@@ -245,11 +440,7 @@ function renderForwardsTable(item) {
   }).join('');
 
   tbody.querySelectorAll('[data-copy-fwd]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const val = btn.getAttribute('data-copy-fwd');
-      try { await navigator.clipboard.writeText(val); toast(`已复制 ${val}`); }
-      catch { toast(`请手动复制: ${val}`, true); }
-    });
+    btn.addEventListener('click', () => copyToClipboard(btn.getAttribute('data-copy-fwd')));
   });
   tbody.querySelectorAll('[data-del-fwd]').forEach((btn) => {
     btn.addEventListener('click', async () => {
@@ -257,11 +448,11 @@ function renderForwardsTable(item) {
       const next = list.filter((_, i) => i !== idx);
       if (!confirm(`确定删除端口转发 ${list[idx]?.bindAddr} → ${list[idx]?.dstAddr}？`)) return;
       try {
-        await api(`/api/v1/servers/${s.id}/mesh/prefs`, {
+        const res = await api(`/api/v1/servers/${encodeURIComponent(s.id)}/mesh/prefs`, {
           method: 'PUT',
           body: JSON.stringify({ localPortForwards: next }),
         });
-        toast('已删除转发规则');
+        notifyPrefsResult(res, res?.reloaded ? '已删除转发规则并热重载' : '已删除转发规则');
         await refreshServers();
         await refreshTopology();
       } catch (err) { toast(err.message, true); }
@@ -297,6 +488,11 @@ function extractRemotePorts(topo, bypassMappings) {
   return ports.size ? Array.from(ports).map((p) => `:${p}`).join(' / ') : ':11010';
 }
 
+function bareIpOf(v) {
+  const s = String(v || '').split('/')[0].trim();
+  return s === '-' ? '' : s;
+}
+
 function renderFlowDiagram(item, topo) {
   const wrap = $('#mesh-flow-diagram');
   if (!wrap || !item) return;
@@ -328,10 +524,10 @@ function renderFlowDiagram(item, topo) {
   const remoteServerVip = remoteLocalPeer?.ipv4 || topo.remote?.serverIpv4 || '-';
   const remotePorts = extractRemotePorts(topo, bypassMappings);
 
-  const bareIpOf = (v) => String(v || '').split('/')[0].trim();
   const remoteServerBareIp = bareIpOf(remoteServerVip);
   const localBareIp = bareIpOf(localNode?.ipv4);
-  const activePeers = localPeers.length ? localPeers : remotePeers;
+  const fromLocal = localPeers.length > 0;
+  const activePeers = fromLocal ? localPeers : remotePeers;
   const relayPeer = localPeers.find((p) => {
     const pIp = bareIpOf(p.ipv4);
     return (remoteServerName && p.hostname === remoteServerName)
@@ -339,9 +535,9 @@ function renderFlowDiagram(item, topo) {
   });
   const otherPeers = activePeers.filter((p) => {
     const pIp = bareIpOf(p.ipv4);
-    const isSelf = String(p.cost || '').toLowerCase() === 'local'
+    const isSelf = (fromLocal && String(p.cost || '').toLowerCase() === 'local')
       || (localBareIp && pIp && pIp === localBareIp)
-      || (localNode && p.hostname === localNode.hostname);
+      || (localNode?.hostname && p.hostname === localNode.hostname);
     const isServer = (remoteServerName && p.hostname === remoteServerName)
       || (remoteServerBareIp && pIp && pIp === remoteServerBareIp);
     return !isSelf && !isServer;
@@ -495,38 +691,65 @@ function renderFlowDiagram(item, topo) {
   `;
 }
 
-async function refreshTopology() {
+async function refreshTopology({ silent = false } = {}) {
   const item = currentItem();
   if (!item) return;
+  if (silent && state.topoInFlight) return;
+
+  const targetSid = item.server.id;
+  if (state.topoController) {
+    try { state.topoController.abort(); } catch {}
+  }
+  const controller = new AbortController();
+  state.topoController = controller;
+  const reqId = ++state.topoReqId;
+  state.topoInFlight = true;
+
   try {
     const [topo, logs] = await Promise.all([
-      api(`/api/v1/servers/${item.server.id}/mesh/topology`),
-      api(`/api/v1/servers/${item.server.id}/mesh/logs?lines=120`),
+      api(`/api/v1/servers/${encodeURIComponent(targetSid)}/mesh/topology`, { signal: controller.signal }),
+      api(`/api/v1/servers/${encodeURIComponent(targetSid)}/mesh/logs?lines=120`, { signal: controller.signal }),
     ]);
+    // Ignore stale response if user switched servers or a newer request started.
+    if (reqId !== state.topoReqId || state.selectedId !== targetSid) return;
+
+    const latestItem = currentItem();
+    if (!latestItem || latestItem.server.id !== targetSid) return;
+
     $('#local-logs').textContent = (logs.logs || []).join('\n') || '尚未启动本地 EasyTier 实例。';
-    renderFlowDiagram(item, topo);
-    const peers = (topo.local?.peers?.length ? topo.local.peers : topo.remote?.topology?.peers) || [];
+    renderFlowDiagram(latestItem, topo);
+
+    const fromLocal = Boolean(topo.local?.peers?.length);
+    const peers = (fromLocal ? topo.local.peers : topo.remote?.topology?.peers) || [];
+    const localNode = (topo.local?.peers || []).find((p) => String(p.cost || '').toLowerCase() === 'local');
+    if (localNode?.ipv4) {
+      $('#stat-vip').textContent = localNode.ipv4;
+    }
+
     const leases = Array.isArray(topo.remote?.leases) ? topo.remote.leases : [];
     const localDeviceId = topo.host?.deviceId || '';
-    const networkCidr = topo.remote?.networkCidr || '10.144.144.0/24';
-    const bareIp = (v) => String(v || '').split('/')[0].trim();
+    const networkCidr = topo.remote?.networkCidr || '10.144.0.0/24';
     const leaseByIp = new Map();
     leases.forEach((l) => {
-      const ip = bareIp(l.ipv4);
+      const ip = bareIpOf(l.ipv4);
       if (ip) leaseByIp.set(ip, l);
     });
     const seenKeys = new Set();
     const rows = peers.map((p) => {
-      const ip = bareIp(p.ipv4);
+      const ip = bareIpOf(p.ipv4);
       const lease = leaseByIp.get(ip) || null;
       if (lease) seenKeys.add(lease.deviceKey || lease.deviceId);
+      const leaseMatchesLocal = Boolean(
+        lease && localDeviceId && lease.deviceId === localDeviceId
+        && (!lease.username || lease.username === latestItem.server.username),
+      );
       return {
         online: true,
         peer: p,
         lease,
         hostname: p.hostname || lease?.hostname || '-',
         ipv4: ip || '-',
-        isLocal: Boolean(p.cost === 'Local' || (lease && localDeviceId && lease.deviceId === localDeviceId)),
+        isLocal: Boolean((fromLocal && String(p.cost || '').toLowerCase() === 'local') || leaseMatchesLocal),
       };
     });
     leases.forEach((l) => {
@@ -537,8 +760,8 @@ async function refreshTopology() {
         peer: null,
         lease: l,
         hostname: l.hostname || l.deviceId || '-',
-        ipv4: bareIp(l.ipv4) || '-',
-        isLocal: Boolean(localDeviceId && l.deviceId === localDeviceId),
+        ipv4: bareIpOf(l.ipv4) || '-',
+        isLocal: Boolean(localDeviceId && l.deviceId === localDeviceId && (!l.username || l.username === latestItem.server.username)),
       });
     });
 
@@ -553,27 +776,32 @@ async function refreshTopology() {
       tbody.innerHTML = '<tr><td colspan="7" class="wb-center wb-muted">暂未发现在线节点（加入共享内网后自动刷新）</td></tr>';
       return;
     }
-    const forwardedIps = new Set(
-      (item.server.localPortForwards || []).map((f) => splitHostPort(f.dstAddr).host).filter(Boolean),
-    );
+    const fwdCountByIp = new Map();
+    (latestItem.server.localPortForwards || []).forEach((f) => {
+      const ip = splitHostPort(f.dstAddr).host;
+      if (ip && ip !== '-') fwdCountByIp.set(ip, (fwdCountByIp.get(ip) || 0) + 1);
+    });
     tbody.innerHTML = rows.map((row) => {
       const p = row.peer;
       const l = row.lease;
+      const fwdCount = fwdCountByIp.get(row.ipv4) || 0;
+      const leaseTarget = l ? (l.deviceKey || l.deviceId) : '';
       const badges = [
         row.isLocal ? '<span class="wb-badge wb-badge-info">本机</span>' : '',
         l?.pinned ? '<span class="wb-badge wb-badge-ok">固定</span>' : '',
+        fwdCount > 0 ? `<span class="wb-badge wb-badge-subtle">已转发 ${fwdCount}</span>` : '',
       ].filter(Boolean).join(' ');
       const copyBtn = row.ipv4 && row.ipv4 !== '-'
         ? `<button type="button" class="wb-btn wb-btn-ghost wb-btn-xs" data-copy-ip="${esc(row.ipv4)}">复制</button>`
         : '';
       const editBtn = l
-        ? `<button type="button" class="wb-btn wb-btn-xs" data-edit-lease="${esc(l.deviceId)}" data-cur-ip="${esc(l.ipv4)}" data-cidr="${esc(networkCidr)}">修改 IP</button>`
+        ? `<button type="button" class="wb-btn wb-btn-xs" data-edit-lease="${esc(leaseTarget)}" data-cur-ip="${esc(l.ipv4)}" data-cidr="${esc(networkCidr)}">修改 IP</button>`
         : '';
-      const fwdBtn = (!row.isLocal && row.ipv4 && row.ipv4 !== '-' && !forwardedIps.has(row.ipv4))
-        ? `<button type="button" class="wb-btn wb-btn-xs" data-add-fwd-ip="${esc(row.ipv4)}" data-add-fwd-host="${esc(row.hostname)}">转发</button>`
+      const fwdBtn = (!row.isLocal && row.ipv4 && row.ipv4 !== '-')
+        ? `<button type="button" class="wb-btn wb-btn-xs" data-add-fwd-ip="${esc(row.ipv4)}" data-add-fwd-host="${esc(row.hostname)}">${fwdCount > 0 ? '+ 转发' : '转发'}</button>`
         : '';
       const relBtn = (l && !row.online)
-        ? `<button type="button" class="wb-btn wb-btn-danger wb-btn-xs" data-del-lease="${esc(l.deviceId)}" data-cur-ip="${esc(l.ipv4)}">释放 IP</button>`
+        ? `<button type="button" class="wb-btn wb-btn-danger wb-btn-xs" data-del-lease="${esc(leaseTarget)}" data-cur-ip="${esc(l.ipv4)}">释放 IP</button>`
         : '';
       return `
         <tr>
@@ -586,7 +814,7 @@ async function refreshTopology() {
             ? `<span class="wb-badge ${p?.isDirectP2p ? 'wb-badge-ok' : 'wb-badge-warn'}">${esc(p?.cost || '在线')}</span>`
             : '<span class="wb-badge wb-badge-subtle">离线租约</span>'}</td>
           <td class="wb-mono">${esc(row.online ? (p?.latencyMs || '-') : '-')}</td>
-          <td class="wb-xs wb-muted wb-mono">${esc(row.online ? `${p?.natType || '-'} · ${p?.tunnelProto || '-'}` : '离线')}</td>
+          <td class="wb-xs wb-muted wb-mono">${esc(row.online ? `${p?.natType || '-'} · ${p?.tunnelProto || '-'}` : formatLocalTime(l?.lastSeenAt))}</td>
           <td class="wb-mono wb-xs">${esc(row.online ? `${p?.rxBytes || '0'} / ${p?.txBytes || '0'}` : '-')}</td>
           <td><div class="wb-actions">${editBtn}${fwdBtn}${relBtn}</div></td>
         </tr>
@@ -594,32 +822,66 @@ async function refreshTopology() {
     }).join('');
 
     tbody.querySelectorAll('[data-copy-ip]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const ip = btn.getAttribute('data-copy-ip');
-        try { await navigator.clipboard.writeText(ip); toast(`已复制 ${ip}`); }
-        catch { toast(`请手动复制: ${ip}`, true); }
-      });
+      btn.addEventListener('click', () => copyToClipboard(btn.getAttribute('data-copy-ip')));
     });
     tbody.querySelectorAll('[data-edit-lease]').forEach((btn) => {
       btn.addEventListener('click', async () => {
-        const devId = btn.getAttribute('data-edit-lease');
+        const leaseKey = btn.getAttribute('data-edit-lease');
         const curIp = btn.getAttribute('data-cur-ip') || '';
-        const cidr = btn.getAttribute('data-cidr') || '10.144.144.0/24';
-        const prefix = (curIp.split('/')[0] || cidr.split('/')[0]).split('.').slice(0, 3).join('.');
-        const curHost = (curIp.split('/')[0] || '').split('.')[3] || '10';
-        const raw = prompt(`修改固定 IP（${prefix}.[主机号 2-254]，网段 ${cidr}）：`, curHost);
+        const cidr = btn.getAttribute('data-cidr') || '10.144.0.0/24';
+        const { mask, maxHost } = cidrHostBounds(cidr);
+        const oldBare = bareIpOf(curIp);
+        const promptHint = mask === 24
+          ? `修改固定 IP（可填主机号 2-${maxHost}，或直接填完整 IPv4；网段 ${cidr}）：`
+          : `修改固定 IP（网段 ${cidr}，请填完整 IPv4 地址）：`;
+        const defaultVal = mask === 24 ? (oldBare.split('.')[3] || '10') : (oldBare || '');
+        const raw = prompt(promptHint, defaultVal);
         if (raw === null) return;
-        const host = Number.parseInt(raw.trim(), 10);
-        if (!Number.isInteger(host) || host < 2 || host > 254) {
-          toast('请输入合法主机号 (2 - 254)', true);
+        const trimmed = raw.trim();
+        let reqBody;
+        if (/^\d+$/.test(trimmed)) {
+          const host = Number(trimmed);
+          if (!Number.isInteger(host) || host < 2 || host > maxHost) {
+            toast(`请输入合法主机号 (2 - ${maxHost})`, true);
+            return;
+          }
+          reqBody = { host };
+        } else if (/^\d+\.\d+\.\d+\.\d+(\/\d+)?$/.test(trimmed)) {
+          reqBody = { ipv4: trimmed };
+        } else {
+          toast('请输入纯数字主机号或合法 IPv4 地址', true);
           return;
         }
         try {
-          const res = await api(`/api/v1/servers/${item.server.id}/mesh/leases/${encodeURIComponent(devId)}`, {
+          const res = await api(`/api/v1/servers/${encodeURIComponent(targetSid)}/mesh/leases/${encodeURIComponent(leaseKey)}`, {
             method: 'PUT',
-            body: JSON.stringify({ host }),
+            body: JSON.stringify(reqBody),
           });
-          toast(res?.reloaded ? `本机固定 IP 已更新为 ${res.lease.ipv4} 并热重载` : `固定 IP 已更新为 ${res.lease.ipv4}`);
+          const newBare = bareIpOf(res?.lease?.ipv4);
+          let syncedFwdCount = 0;
+          const curSrv = currentItem()?.server;
+          const existingFwds = Array.isArray(curSrv?.localPortForwards) ? curSrv.localPortForwards : [];
+          if (oldBare && newBare && oldBare !== newBare && existingFwds.length) {
+            const updatedFwds = existingFwds.map((f) => {
+              const dst = splitHostPort(f.dstAddr);
+              if (dst.host === oldBare) {
+                syncedFwdCount += 1;
+                return { ...f, dstAddr: `${newBare}:${dst.port}` };
+              }
+              return f;
+            });
+            if (syncedFwdCount > 0) {
+              const pRes = await api(`/api/v1/servers/${encodeURIComponent(targetSid)}/mesh/prefs`, {
+                method: 'PUT',
+                body: JSON.stringify({ localPortForwards: updatedFwds }),
+              });
+              if (pRes?.reloadError) toast(`端口转发目标 IP 已同步，但热重载失败: ${pRes.reloadError}`, true);
+            }
+          }
+          const syncNote = syncedFwdCount > 0 ? `，已同步更新 ${syncedFwdCount} 条端口转发` : '';
+          toast(res?.reloaded
+            ? `本机固定 IP 已更新为 ${res.lease.ipv4} 并热重载${syncNote}`
+            : `固定 IP 已更新为 ${res.lease.ipv4}${syncNote}`);
           await refreshServers();
           await refreshTopology();
         } catch (err) { toast(err.message, true); }
@@ -629,24 +891,48 @@ async function refreshTopology() {
       btn.addEventListener('click', async () => {
         const dstIp = btn.getAttribute('data-add-fwd-ip') || '';
         const hostName = btn.getAttribute('data-add-fwd-host') || dstIp;
-        const existing = Array.isArray(item.server.localPortForwards) ? item.server.localPortForwards : [];
+        const curSrv = currentItem()?.server;
+        const existing = Array.isArray(curSrv?.localPortForwards) ? curSrv.localPortForwards : [];
         const used = new Set(existing.map((f) => Number.parseInt(splitHostPort(f.bindAddr).port, 10)));
         let localPort = 22118;
         while (used.has(localPort) && localPort < 65500) localPort += 1;
-        const raw = prompt(`为 ${hostName} (${dstIp}) 添加持久化转发（格式：本地监听地址:本地端口,目标端口）：`, `127.0.0.1:${localPort},21118`);
+        const raw = prompt(`为 ${hostName} (${dstIp}) 添加持久化转发（格式：proto,本地监听地址:本地端口,目标端口[,备注]；省略 proto 默认 tcp）：`, `tcp,127.0.0.1:${localPort},21118,rustdesk-${hostName}`);
         if (!raw) return;
-        const [bindAddr, dstPort] = raw.split(',').map((x) => x.trim());
-        if (!bindAddr || !dstPort) { toast('格式错误，应为 127.0.0.1:22118,21118', true); return; }
+        const parts = raw.split(',').map((x) => x.trim());
+        let proto = 'tcp';
+        let bindAddr = '';
+        let dstPort = '';
+        let comment = '';
+        if (parts[0]?.toLowerCase() === 'tcp' || parts[0]?.toLowerCase() === 'udp') {
+          proto = parts[0].toLowerCase();
+          bindAddr = parts[1] || '';
+          dstPort = parts[2] || '';
+          comment = parts.slice(3).join(',').trim() || `fwd-${hostName}`;
+        } else {
+          bindAddr = parts[0] || '';
+          dstPort = parts[1] || '';
+          comment = parts.slice(2).join(',').trim() || `fwd-${hostName}`;
+        }
+        const dstPortNum = Number(dstPort);
+        try {
+          validateHostPort(bindAddr, '本地监听地址');
+          if (!/^\d+$/.test(dstPort) || !Number.isInteger(dstPortNum) || dstPortNum < 1 || dstPortNum > 65535) {
+            throw new Error(`目标端口无效（1-65535）: ${dstPort}`);
+          }
+        } catch (vErr) {
+          toast(vErr.message, true);
+          return;
+        }
         const next = [
-          ...existing.filter((f) => !(f.proto === 'tcp' && f.bindAddr === bindAddr)),
-          { proto: 'tcp', bindAddr, dstAddr: `${dstIp}:${dstPort}`, comment: `rustdesk-${hostName}` },
+          ...existing.filter((f) => !((f.proto || 'tcp').toLowerCase() === proto && f.bindAddr === bindAddr)),
+          { proto, bindAddr, dstAddr: `${dstIp}:${dstPortNum}`, comment },
         ];
         try {
-          await api(`/api/v1/servers/${item.server.id}/mesh/prefs`, {
+          const res = await api(`/api/v1/servers/${encodeURIComponent(targetSid)}/mesh/prefs`, {
             method: 'PUT',
             body: JSON.stringify({ localPortForwards: next, localAutoRestoreForwards: true }),
           });
-          toast(`已添加持久转发 ${bindAddr} → ${dstIp}:${dstPort}`);
+          notifyPrefsResult(res, `已添加持久转发 ${proto.toUpperCase()} ${bindAddr} → ${dstIp}:${dstPortNum}`);
           await refreshServers();
           await refreshTopology();
         } catch (err) { toast(err.message, true); }
@@ -654,77 +940,124 @@ async function refreshTopology() {
     });
     tbody.querySelectorAll('[data-del-lease]').forEach((btn) => {
       btn.addEventListener('click', async () => {
-        const devId = btn.getAttribute('data-del-lease');
+        const leaseKey = btn.getAttribute('data-del-lease');
         const curIp = btn.getAttribute('data-cur-ip') || '';
         if (!confirm(`确定释放固定 IP ${curIp}？`)) return;
         try {
-          await api(`/api/v1/servers/${item.server.id}/mesh/leases/${encodeURIComponent(devId)}`, { method: 'DELETE' });
+          await api(`/api/v1/servers/${encodeURIComponent(targetSid)}/mesh/leases/${encodeURIComponent(leaseKey)}`, { method: 'DELETE' });
           toast(`已释放固定 IP ${curIp}`);
+          await refreshServers();
           await refreshTopology();
         } catch (err) { toast(err.message, true); }
       });
     });
   } catch (err) {
-    toast(err.message, true);
+    if (err?.name === 'AbortError') return;
+    if (!silent) toast(err.message, true);
+  } finally {
+    if (reqId === state.topoReqId) {
+      state.topoInFlight = false;
+    }
   }
 }
 
 $('#login-form').addEventListener('submit', async (e) => {
   e.preventDefault();
-  const fd = new FormData(e.target);
+  const submitBtn = e.target.querySelector('[type="submit"]');
+  await withBtnBusy(submitBtn, async () => {
+    const fd = new FormData(e.target);
+    try {
+      const data = await api('/api/v1/servers/login', {
+        method: 'POST',
+        body: JSON.stringify({
+          endpoint: fd.get('endpoint'),
+          username: fd.get('username'),
+          password: fd.get('password'),
+          name: fd.get('name'),
+        }),
+      });
+      state.selectedId = data.server.id;
+      e.target.reset();
+      closeLogin();
+      toast(`独立账号 ${data.server.username} 登录成功`);
+      await refreshServers();
+      await refreshTopology();
+    } catch (err) { toast(err.message, true); }
+  });
+});
+
+$('#chpw-form')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const item = currentItem();
+  if (!item) return;
+  const submitBtn = e.target.querySelector('[type="submit"]');
+  await withBtnBusy(submitBtn, async () => {
+    const fd = new FormData(e.target);
+    try {
+      await api(`/api/v1/servers/${encodeURIComponent(item.server.id)}/password`, {
+        method: 'POST',
+        body: JSON.stringify({
+          oldPassword: fd.get('oldPassword'),
+          newPassword: fd.get('newPassword'),
+        }),
+      });
+      closeChpw();
+      toast('密码已修改，请使用新密码重新独立登录');
+      await refreshServers();
+      await refreshTopology();
+    } catch (err) { toast(err.message, true); }
+  });
+});
+
+$('#btn-refresh-all').addEventListener('click', async () => {
   try {
-    const data = await api('/api/v1/servers/login', {
-      method: 'POST',
-      body: JSON.stringify({
-        endpoint: fd.get('endpoint'),
-        username: fd.get('username'),
-        password: fd.get('password'),
-        name: fd.get('name'),
-      }),
-    });
-    state.selectedId = data.server.id;
-    e.target.reset();
-    closeLogin();
-    toast(`独立账号 ${data.server.username} 登录成功`);
     await refreshServers();
     await refreshTopology();
+    if ($('#pane-admin')?.classList.contains('is-active')) await loadAdminView();
   } catch (err) { toast(err.message, true); }
 });
+$('#btn-refresh-topo').addEventListener('click', () => refreshTopology());
 
-$('#btn-refresh-all').addEventListener('click', async () => { await refreshServers(); await refreshTopology(); });
-$('#btn-refresh-topo').addEventListener('click', refreshTopology);
+$('#btn-join-mesh').addEventListener('click', async (e) => {
+  const item = currentItem();
+  if (!item || !item.server.loggedIn) return;
+  await withBtnBusy(e.currentTarget, async () => {
+    try {
+      toast('正在拉取内网配置并启动 EasyTier...');
+      await api(`/api/v1/servers/${encodeURIComponent(item.server.id)}/mesh/join`, { method: 'POST' });
+      toast('已加入共享 EasyTier 内网');
+      await refreshServers();
+      scheduleActionTimer(() => refreshTopology({ silent: true }), 1200);
+    } catch (err) { toast(err.message, true); }
+  });
+});
 
-$('#btn-join-mesh').addEventListener('click', async () => {
+$('#btn-leave-mesh').addEventListener('click', async (e) => {
   const item = currentItem();
   if (!item) return;
-  try {
-    toast('正在拉取内网配置并启动 EasyTier...');
-    await api(`/api/v1/servers/${item.server.id}/mesh/join`, { method: 'POST' });
-    toast('已加入共享 EasyTier 内网');
-    await refreshServers();
-    setTimeout(refreshTopology, 1200);
-  } catch (err) { toast(err.message, true); }
+  await withBtnBusy(e.currentTarget, async () => {
+    try {
+      await api(`/api/v1/servers/${encodeURIComponent(item.server.id)}/mesh/leave`, { method: 'POST' });
+      toast('已断开共享内网');
+      await refreshServers();
+      await refreshTopology({ silent: true });
+    } catch (err) { toast(err.message, true); }
+  });
 });
 
-$('#btn-leave-mesh').addEventListener('click', async () => {
-  const item = currentItem();
-  if (!item) return;
-  try {
-    await api(`/api/v1/servers/${item.server.id}/mesh/leave`, { method: 'POST' });
-    toast('已断开共享内网');
-    await refreshServers();
-  } catch (err) { toast(err.message, true); }
-});
-
-$('#btn-delete-server').addEventListener('click', async () => {
+$('#btn-delete-server').addEventListener('click', async (e) => {
   const item = currentItem();
   if (!item) return;
   if (!confirm(`确定移除服务器记录 ${item.server.name || item.server.host}？`)) return;
-  try {
-    await api(`/api/v1/servers/${item.server.id}`, { method: 'DELETE' });
-    toast('已移除记录');
-    await refreshServers();
-  } catch (err) { toast(err.message, true); }
+  await withBtnBusy(e.currentTarget, async () => {
+    try {
+      await api(`/api/v1/servers/${encodeURIComponent(item.server.id)}`, { method: 'DELETE' });
+      toast('已移除记录');
+      await refreshServers();
+      if (currentItem()) await refreshTopology({ silent: true });
+      else resetTopologyView();
+    } catch (err) { toast(err.message, true); }
+  });
 });
 
 $('#prefs-form').addEventListener('submit', async (e) => {
@@ -733,151 +1066,209 @@ $('#prefs-form').addEventListener('submit', async (e) => {
   if (!item) return;
   const fd = new FormData(e.target);
   const cidrs = String(fd.get('localProxyCidrs') || '').split(',').map((s) => s.trim()).filter(Boolean);
-  const forwards = String(fd.get('localPortForwards') || '').split('\n').map((l) => l.trim()).filter(Boolean).map((line) => {
-    const [proto, bindAddr, dstAddr, comment] = line.split(',').map((s) => (s || '').trim());
-    return { proto: proto || 'tcp', bindAddr, dstAddr, comment: comment || '' };
-  }).filter((x) => x.bindAddr && x.dstAddr);
+  const rawLines = String(fd.get('localPortForwards') || '').split('\n');
+  const forwards = [];
   try {
-    const res = await api(`/api/v1/servers/${item.server.id}/mesh/prefs`, {
-      method: 'PUT',
-      body: JSON.stringify({
-        localNoTun: e.target.localNoTun.checked,
-        localBypassHostTun: e.target.localBypassHostTun.checked,
-        localSocks5Proxy: String(fd.get('localSocks5Proxy') || '').trim(),
-        localProxyCidrs: cidrs,
-        localPortForwards: forwards,
-      }),
+    rawLines.forEach((raw, idx) => {
+      const line = raw.trim();
+      if (!line) return;
+      forwards.push(parseForwardLine(line, idx + 1));
     });
-    if (res?.reloadError) {
-      toast(`偏好已保存，但热重载失败: ${res.reloadError}`, true);
-    } else {
-      toast(res?.reloaded ? '已保存偏好并热重载 EasyTier 内网连接' : '已保存本机接入偏好');
-    }
-    await refreshServers();
-    if (res?.reloaded) setTimeout(refreshTopology, 1200);
-  } catch (err) { toast(err.message, true); }
+  } catch (vErr) {
+    toast(vErr.message, true);
+    return;
+  }
+  const submitBtn = e.target.querySelector('[type="submit"]');
+  await withBtnBusy(submitBtn, async () => {
+    try {
+      const res = await api(`/api/v1/servers/${encodeURIComponent(item.server.id)}/mesh/prefs`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          localNoTun: e.target.localNoTun.checked,
+          localBypassHostTun: e.target.localBypassHostTun.checked,
+          localSocks5Proxy: String(fd.get('localSocks5Proxy') || '').trim(),
+          localProxyCidrs: cidrs,
+          localPortForwards: forwards,
+        }),
+      });
+      notifyPrefsResult(res, res?.reloaded ? '已保存偏好并热重载 EasyTier 内网连接' : '已保存本机接入偏好');
+      await refreshServers();
+      if (res?.reloaded) scheduleActionTimer(() => refreshTopology({ silent: true }), 1200);
+    } catch (err) { toast(err.message, true); }
+  });
 });
 
-$('#fwd-auto-switch')?.addEventListener('click', async () => {
+// Bind to checkbox change event (avoiding label click double-toggle bug)
+$('#fwd-auto-toggle')?.addEventListener('change', async (e) => {
   const item = currentItem();
-  const inp = $('#fwd-auto-toggle');
-  if (!item || !inp) return;
-  const nextVal = !inp.checked;
-  inp.checked = nextVal;
-  $('#fwd-auto-switch').classList.toggle('is-on', nextVal);
+  const inp = e.currentTarget;
+  if (!item || !inp || inp.disabled) return;
+  const nextVal = inp.checked;
+  inp.disabled = true;
+  $('#fwd-auto-switch')?.classList.toggle('is-on', nextVal);
   try {
-    const res = await api(`/api/v1/servers/${item.server.id}/mesh/prefs`, {
+    const res = await api(`/api/v1/servers/${encodeURIComponent(item.server.id)}/mesh/prefs`, {
       method: 'PUT',
       body: JSON.stringify({ localAutoRestoreForwards: nextVal }),
     });
-    toast(nextVal
+    notifyPrefsResult(res, nextVal
       ? (res?.reloaded ? '已开启持久化端口转发并热重载生效' : '已开启持久化端口转发')
       : (res?.reloaded ? '已暂停端口转发（规则已保留）' : '已关闭持久化端口转发（规则已保留）'));
     await refreshServers();
+    await refreshTopology({ silent: true });
   } catch (err) {
     toast(err.message, true);
     await refreshServers();
+  } finally {
+    inp.disabled = false;
   }
 });
 
-// SSH Private Key picker + live fingerprint inspection
-$('#btn-deploy-pick-key').addEventListener('click', () => $('#deploy-key-file').click());
-$('#deploy-key-file').addEventListener('change', async (e) => {
-  const f = e.target.files?.[0];
-  if (!f) return;
-  const text = await f.text();
-  $('#deploy-form').sshKey.value = text;
-  e.target.value = '';
+// Shared SSH Private Key live inspection helper (works on file pick, paste, and passphrase blur)
+async function inspectFormSshKey(formEl, infoEl) {
+  const key = String(formEl.sshKey?.value || '').trim();
+  if (!key) {
+    if (infoEl) infoEl.textContent = '';
+    return;
+  }
   try {
     const res = await api('/api/v1/ssh/key-info', {
       method: 'POST',
-      body: JSON.stringify({ privateKey: text, passphrase: $('#deploy-form').sshKeyPass.value }),
+      body: JSON.stringify({ privateKey: key, passphrase: String(formEl.sshKeyPass?.value || '') }),
     });
-    $('#deploy-key-info').textContent = res.usable
-      ? `已识别私钥: ${res.info.label} (${res.info.formatLabel}) · ${res.info.fingerprint}`
-      : `提示: ${res.error}`;
-  } catch (err) { $('#deploy-key-info').textContent = err.message; }
-});
+    if (infoEl) {
+      infoEl.textContent = res.usable
+        ? `已识别私钥: ${res.info.label} (${res.info.formatLabel}) · ${res.info.fingerprint}`
+        : `提示: ${res.error}`;
+    }
+  } catch (err) {
+    if (infoEl) infoEl.textContent = err.message;
+  }
+}
+
+function bindSshKeyPicker(btnId, fileId, formId, infoId) {
+  const formEl = $(formId);
+  const infoEl = $(infoId);
+  $(btnId)?.addEventListener('click', () => $(fileId)?.click());
+  $(fileId)?.addEventListener('change', async (e) => {
+    const f = e.target.files?.[0];
+    if (!f || !formEl) return;
+    formEl.sshKey.value = await f.text();
+    e.target.value = '';
+    await inspectFormSshKey(formEl, infoEl);
+  });
+  formEl?.sshKey?.addEventListener('blur', () => inspectFormSshKey(formEl, infoEl));
+  formEl?.sshKeyPass?.addEventListener('blur', () => inspectFormSshKey(formEl, infoEl));
+}
+bindSshKeyPicker('#btn-deploy-pick-key', '#deploy-key-file', '#deploy-form', '#deploy-key-info');
+bindSshKeyPicker('#btn-regadmin-pick-key', '#regadmin-key-file', '#regadmin-form', '#regadmin-key-info');
 
 function readDeployPayload() {
   const f = $('#deploy-form');
   const fd = new FormData(f);
+  const sshPassword = String(fd.get('sshPassword') || '');
+  const sshKey = String(fd.get('sshKey') || '');
   return {
-    host: fd.get('host'),
+    host: String(fd.get('host') || '').trim(),
     sshPort: Number(fd.get('sshPort') || 22),
-    sshUser: fd.get('sshUser') || 'root',
-    sshPassword: fd.get('sshPassword'),
-    sudoPassword: fd.get('sudoPassword'),
-    sshKey: fd.get('sshKey'),
-    sshKeyPass: fd.get('sshKeyPass'),
+    sshUser: String(fd.get('sshUser') || 'root').trim(),
+    sshPassword,
+    sudoPassword: String(fd.get('sudoPassword') || ''),
+    sshKey,
+    sshKeyPass: String(fd.get('sshKeyPass') || ''),
+    useLocalAgent: !sshPassword && !sshKey.trim(),
     hubPort: Number(fd.get('hubPort') || 18500),
     relayPort: Number(fd.get('relayPort') || 11010),
     wsPort: Number(fd.get('wsPort') || 11011),
-    networkCidr: fd.get('networkCidr'),
-    serverIpv4: fd.get('serverIpv4'),
-    networkName: fd.get('networkName'),
-    adminUser: fd.get('adminUser'),
-    adminPass: fd.get('adminPass'),
+    networkCidr: String(fd.get('networkCidr') || '').trim(),
+    serverIpv4: String(fd.get('serverIpv4') || '').trim(),
+    networkName: String(fd.get('networkName') || '').trim(),
+    adminUser: String(fd.get('adminUser') || '').trim(),
+    adminPass: String(fd.get('adminPass') || ''),
     force: f.force.checked,
   };
 }
 
-$('#btn-ssh-scan').addEventListener('click', async () => {
-  $('#deploy-output').textContent = '正在通过 SSH 只读探查目标服务器...';
-  try {
-    const res = await api('/api/v1/deploy/scan', { method: 'POST', body: JSON.stringify(readDeployPayload()) });
-    $('#deploy-output').textContent = JSON.stringify(res, null, 2);
-    toast(res.readyToDeploy ? '探查通过，可以部署' : '探查发现冲突', !res.readyToDeploy);
-  } catch (err) { $('#deploy-output').textContent = `错误: ${err.message}`; toast(err.message, true); }
+$('#btn-ssh-scan').addEventListener('click', async (e) => {
+  await withBtnBusy(e.currentTarget, async () => {
+    $('#deploy-output').textContent = '正在通过 SSH 只读探查目标服务器...';
+    try {
+      const res = await api('/api/v1/deploy/scan', { method: 'POST', body: JSON.stringify(readDeployPayload()) });
+      $('#deploy-output').textContent = JSON.stringify(res, null, 2);
+      toast(res.readyToDeploy ? '探查通过，可以部署' : '探查发现冲突', !res.readyToDeploy);
+    } catch (err) { $('#deploy-output').textContent = `错误: ${err.message}`; toast(err.message, true); }
+  });
 });
 
 $('#deploy-form').addEventListener('submit', async (e) => {
   e.preventDefault();
-  $('#deploy-output').textContent = '正在通过 SSH 部署 easytier-server + easytier-hub（直接推送插件内置二进制，无需下载），请稍候...';
-  try {
-    const res = await api('/api/v1/deploy/server', { method: 'POST', body: JSON.stringify(readDeployPayload()) });
-    $('#deploy-output').textContent = (res.deploy?.logs || []).join('\n') + '\n\n' + JSON.stringify(res.deploy, null, 2);
-    if (res.server) state.selectedId = res.server.id;
-    toast('SSH 远程部署成功');
-    await refreshServers();
-  } catch (err) { $('#deploy-output').textContent = `部署失败: ${err.message}`; toast(err.message, true); }
+  const submitBtn = e.target.querySelector('[type="submit"]');
+  await withBtnBusy(submitBtn, async () => {
+    $('#deploy-output').textContent = '正在通过 SSH 部署 easytier-server + easytier-hub（直接推送插件内置二进制，无需下载），请稍候...';
+    try {
+      const res = await api('/api/v1/deploy/server', { method: 'POST', body: JSON.stringify(readDeployPayload()) });
+      $('#deploy-output').textContent = (res.deploy?.logs || []).join('\n') + '\n\n' + JSON.stringify(res.deploy, null, 2);
+      if (res.server) state.selectedId = res.server.id;
+      toast('SSH 远程部署成功');
+      await refreshServers();
+      await refreshTopology({ silent: true });
+    } catch (err) { $('#deploy-output').textContent = `部署失败: ${err.message}`; toast(err.message, true); }
+  });
 });
 
-$('#btn-ssh-uninstall').addEventListener('click', async () => {
+$('#btn-ssh-uninstall').addEventListener('click', async (e) => {
   const p = readDeployPayload();
+  if (!p.host) {
+    toast('请先填写目标服务器地址 (Host / IP)', true);
+    return;
+  }
   if (!confirm(`确定通过 SSH 卸载 ${p.host} 上的 EasyTier 与 Hub？`)) return;
-  $('#deploy-output').textContent = '正在执行 SSH 卸载...';
-  try {
-    const res = await api('/api/v1/deploy/uninstall', { method: 'POST', body: JSON.stringify(p) });
-    $('#deploy-output').textContent = res.message;
-    toast('卸载完成');
-  } catch (err) { $('#deploy-output').textContent = `卸载失败: ${err.message}`; toast(err.message, true); }
+  await withBtnBusy(e.currentTarget, async () => {
+    $('#deploy-output').textContent = '正在执行 SSH 卸载...';
+    try {
+      const res = await api('/api/v1/deploy/uninstall', { method: 'POST', body: JSON.stringify(p) });
+      $('#deploy-output').textContent = res.message;
+      toast('卸载完成');
+    } catch (err) { $('#deploy-output').textContent = `卸载失败: ${err.message}`; toast(err.message, true); }
+  });
 });
 
 $('#regadmin-form').addEventListener('submit', async (e) => {
   e.preventDefault();
-  const fd = new FormData(e.target);
-  $('#regadmin-output').textContent = '正在通过 SSH 注册管理员账号...';
-  try {
-    const res = await api('/api/v1/deploy/register-admin', {
-      method: 'POST',
-      body: JSON.stringify({
-        host: fd.get('host'),
-        sshPort: Number(fd.get('sshPort') || 22),
-        sshUser: fd.get('sshUser') || 'root',
-        sshPassword: fd.get('sshPassword'),
-        sshKey: fd.get('sshKey'),
-        username: fd.get('username'),
-        password: fd.get('password'),
-        role: fd.get('role'),
-        autoLogin: true,
-      }),
-    });
-    $('#regadmin-output').textContent = JSON.stringify(res, null, 2);
-    if (res.server) state.selectedId = res.server.id;
-    toast(`已通过 SSH 注册 ${res.register.user.username}`);
-    await refreshServers();
-  } catch (err) { $('#regadmin-output').textContent = `注册失败: ${err.message}`; toast(err.message, true); }
+  const submitBtn = e.target.querySelector('[type="submit"]');
+  await withBtnBusy(submitBtn, async () => {
+    const fd = new FormData(e.target);
+    const sshPassword = String(fd.get('sshPassword') || '');
+    const sshKey = String(fd.get('sshKey') || '');
+    $('#regadmin-output').textContent = '正在通过 SSH 注册管理员账号...';
+    try {
+      const res = await api('/api/v1/deploy/register-admin', {
+        method: 'POST',
+        body: JSON.stringify({
+          host: String(fd.get('host') || '').trim(),
+          sshPort: Number(fd.get('sshPort') || 22),
+          sshUser: String(fd.get('sshUser') || 'root').trim(),
+          sshPassword,
+          sudoPassword: String(fd.get('sudoPassword') || ''),
+          sshKey,
+          sshKeyPass: String(fd.get('sshKeyPass') || ''),
+          useLocalAgent: !sshPassword && !sshKey.trim(),
+          username: String(fd.get('username') || '').trim(),
+          password: String(fd.get('password') || ''),
+          role: fd.get('role'),
+          autoLogin: true,
+        }),
+      });
+      $('#regadmin-output').textContent = JSON.stringify(res, null, 2);
+      if (res.server) state.selectedId = res.server.id;
+      const loginNote = res.server
+        ? '并已自动登录'
+        : (res.register?.autoLoginError ? `（自动登录未成功: ${res.register.autoLoginError}）` : '（请手动登录）');
+      toast(`已通过 SSH 注册 ${res.register.user.username} ${loginNote}`);
+      await refreshServers();
+      await refreshTopology({ silent: true });
+    } catch (err) { $('#regadmin-output').textContent = `注册失败: ${err.message}`; toast(err.message, true); }
+  });
 });
 
 // Admin workspace
@@ -886,15 +1277,30 @@ async function loadAdminView() {
   const isAdmin = Boolean(item && item.server.loggedIn && item.server.role === 'admin');
   $('#admin-guard').classList.toggle('wb-hidden', isAdmin);
   $('#admin-workspace').classList.toggle('wb-hidden', !isAdmin);
-  if (!isAdmin) return;
+  if (!isAdmin) {
+    resetAdminViewDOM();
+    return;
+  }
 
   const sid = item.server.id;
+  if (state.adminController) {
+    try { state.adminController.abort(); } catch {}
+  }
+  const controller = new AbortController();
+  state.adminController = controller;
+  const reqId = ++state.adminReqId;
+
+  resetAdminViewDOM();
+  $('#admin-banner-title').textContent = `管理员控制台 · ${item.server.name || item.server.host}（加载中...）`;
+
   try {
     const [cfgRes, usersRes, rawRes] = await Promise.all([
-      api(`/api/v1/servers/${sid}/admin/mesh-config`),
-      api(`/api/v1/servers/${sid}/admin/users`),
-      api(`/api/v1/servers/${sid}/admin/raw-config`),
+      api(`/api/v1/servers/${encodeURIComponent(sid)}/admin/mesh-config`, { signal: controller.signal }),
+      api(`/api/v1/servers/${encodeURIComponent(sid)}/admin/users`, { signal: controller.signal }),
+      api(`/api/v1/servers/${encodeURIComponent(sid)}/admin/raw-config`, { signal: controller.signal }),
     ]);
+    if (reqId !== state.adminReqId || state.selectedId !== sid) return;
+
     const c = cfgRes.config;
     $('#admin-banner-title').textContent = `管理员控制台 · ${item.server.name || item.server.host}`;
     $('#admin-svc-state').textContent = `服务状态: ${cfgRes.serviceState || '-'}`;
@@ -914,16 +1320,21 @@ async function loadAdminView() {
     f.serverNoTun.checked = Boolean(c.serverNoTun);
     f.defaultClientNoTun.checked = Boolean(c.defaultClientNoTun);
     $('#raw-toml-editor').value = rawRes.content || '';
-    renderAdminUsers(usersRes.users || []);
-  } catch (err) { toast(err.message, true); }
+    renderAdminUsers(sid, usersRes.users || []);
+  } catch (err) {
+    if (err?.name === 'AbortError') return;
+    toast(err.message, true);
+  }
 }
 
-function renderAdminUsers(users) {
+function renderAdminUsers(sid, users) {
+  if (sid !== state.selectedId) return;
   const tbody = $('#admin-users-tbody');
   tbody.innerHTML = users.map((u) => `
     <tr>
       <td><div class="wb-strong">${esc(u.username)}</div><div class="wb-xs wb-muted">${esc(u.note || '')}</div></td>
       <td><span class="wb-badge ${u.role === 'admin' ? 'wb-badge-warn' : 'wb-badge-info'}">${esc(u.role)}</span></td>
+      <td class="wb-xs wb-muted">${esc(u.createdVia === 'ssh' ? 'SSH 注册' : '管理面板')}</td>
       <td class="wb-mono">${esc(u.assignedIpv4 || 'DHCP')}</td>
       <td><span class="wb-badge ${u.disabled ? 'wb-badge-subtle' : 'wb-badge-ok'}">${u.disabled ? '已停用' : '正常'}</span></td>
       <td class="wb-actions">
@@ -933,23 +1344,32 @@ function renderAdminUsers(users) {
     </tr>
   `).join('');
 
-  const sid = state.selectedId;
   tbody.querySelectorAll('[data-toggle]').forEach((b) => b.addEventListener('click', async () => {
     const nextDisabled = b.dataset.disabled !== 'true';
+    const uid = b.dataset.toggle;
     try {
-      await api(`/api/v1/servers/${sid}/admin/users/${b.dataset.toggle}`, {
+      const res = await api(`/api/v1/servers/${encodeURIComponent(sid)}/admin/users/${encodeURIComponent(uid)}`, {
         method: 'PUT',
         body: JSON.stringify({ disabled: nextDisabled, rotateSecretOnDisable: true }),
       });
-      toast(nextDisabled ? '已停用并轮换共享密钥' : '已重新启用');
+      if (res?.rotateError) {
+        toast(`账号状态已更新，但密钥轮换失败: ${res.rotateError}`, true);
+      } else {
+        toast(nextDisabled ? '已停用并轮换共享密钥' : '已重新启用');
+      }
       await loadAdminView();
     } catch (err) { toast(err.message, true); }
   }));
   tbody.querySelectorAll('[data-rm]').forEach((b) => b.addEventListener('click', async () => {
     if (!confirm('确定删除该账号并自动轮换共享密钥？')) return;
+    const uid = b.dataset.rm;
     try {
-      await api(`/api/v1/servers/${sid}/admin/users/${b.dataset.rm}?rotate=true`, { method: 'DELETE' });
-      toast('已删除并轮换密钥');
+      const res = await api(`/api/v1/servers/${encodeURIComponent(sid)}/admin/users/${encodeURIComponent(uid)}?rotate=true`, { method: 'DELETE' });
+      if (res?.rotateError) {
+        toast(`账号已删除，但密钥轮换失败: ${res.rotateError}`, true);
+      } else {
+        toast('已删除并轮换密钥');
+      }
       await loadAdminView();
     } catch (err) { toast(err.message, true); }
   }));
@@ -957,86 +1377,112 @@ function renderAdminUsers(users) {
 
 $('#admin-config-form').addEventListener('submit', async (e) => {
   e.preventDefault();
+  const sid = state.selectedId;
+  if (!sid) return;
   const f = e.target;
-  const fd = new FormData(f);
-  try {
-    await api(`/api/v1/servers/${state.selectedId}/admin/mesh-config`, {
-      method: 'PUT',
-      body: JSON.stringify({
-        publicHost: fd.get('publicHost'),
-        networkName: fd.get('networkName'),
-        networkCidr: fd.get('networkCidr'),
-        serverIpv4: fd.get('serverIpv4'),
-        listeners: String(fd.get('listeners') || '').split(',').map((s) => s.trim()).filter(Boolean),
-        relayNetworkWhitelist: fd.get('relayNetworkWhitelist'),
-        serverProxyCidrs: String(fd.get('serverProxyCidrs') || '').split(',').map((s) => s.trim()).filter(Boolean),
-        allowMemberSubnetProxy: f.allowMemberSubnetProxy.checked,
-        enableKcpProxy: f.enableKcpProxy.checked,
-        enableQuicProxy: f.enableQuicProxy.checked,
-        serverNoTun: f.serverNoTun.checked,
-        defaultClientNoTun: f.defaultClientNoTun.checked,
-        restart: true,
-      }),
-    });
-    toast('配置已保存并重启生效');
-    await loadAdminView();
-  } catch (err) { toast(err.message, true); }
+  const submitBtn = f.querySelector('[type="submit"]');
+  await withBtnBusy(submitBtn, async () => {
+    const fd = new FormData(f);
+    try {
+      await api(`/api/v1/servers/${encodeURIComponent(sid)}/admin/mesh-config`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          publicHost: fd.get('publicHost'),
+          networkName: fd.get('networkName'),
+          networkCidr: fd.get('networkCidr'),
+          serverIpv4: fd.get('serverIpv4'),
+          listeners: String(fd.get('listeners') || '').split(',').map((s) => s.trim()).filter(Boolean),
+          relayNetworkWhitelist: fd.get('relayNetworkWhitelist'),
+          serverProxyCidrs: String(fd.get('serverProxyCidrs') || '').split(',').map((s) => s.trim()).filter(Boolean),
+          allowMemberSubnetProxy: f.allowMemberSubnetProxy.checked,
+          enableKcpProxy: f.enableKcpProxy.checked,
+          enableQuicProxy: f.enableQuicProxy.checked,
+          serverNoTun: f.serverNoTun.checked,
+          defaultClientNoTun: f.defaultClientNoTun.checked,
+          restart: true,
+        }),
+      });
+      toast('配置已保存并重启生效');
+      await loadAdminView();
+      await refreshServers();
+    } catch (err) { toast(err.message, true); }
+  });
 });
 
 $('#create-member-form').addEventListener('submit', async (e) => {
   e.preventDefault();
-  const fd = new FormData(e.target);
-  try {
-    await api(`/api/v1/servers/${state.selectedId}/admin/users`, {
-      method: 'POST',
-      body: JSON.stringify({
-        username: fd.get('username'),
-        password: fd.get('password'),
-        role: 'user',
-        assignedIpv4: fd.get('assignedIpv4'),
-        note: fd.get('note'),
-      }),
-    });
-    e.target.reset();
-    toast('成员账号创建成功');
-    await loadAdminView();
-  } catch (err) { toast(err.message, true); }
+  const sid = state.selectedId;
+  if (!sid) return;
+  const submitBtn = e.target.querySelector('[type="submit"]');
+  await withBtnBusy(submitBtn, async () => {
+    const fd = new FormData(e.target);
+    try {
+      await api(`/api/v1/servers/${encodeURIComponent(sid)}/admin/users`, {
+        method: 'POST',
+        body: JSON.stringify({
+          username: fd.get('username'),
+          password: fd.get('password'),
+          role: 'user',
+          assignedIpv4: fd.get('assignedIpv4'),
+          note: fd.get('note'),
+        }),
+      });
+      e.target.reset();
+      toast('成员账号创建成功');
+      await loadAdminView();
+    } catch (err) { toast(err.message, true); }
+  });
 });
 
-$('#btn-rotate-secret').addEventListener('click', async () => {
-  if (!confirm('确定轮换共享内网密钥？')) return;
-  try {
-    await api(`/api/v1/servers/${state.selectedId}/admin/rotate-secret`, { method: 'POST' });
-    toast('密钥已轮换');
-    await loadAdminView();
-  } catch (err) { toast(err.message, true); }
+$('#btn-rotate-secret').addEventListener('click', async (e) => {
+  const sid = state.selectedId;
+  if (!sid || !confirm('确定轮换共享内网密钥？')) return;
+  await withBtnBusy(e.currentTarget, async () => {
+    try {
+      await api(`/api/v1/servers/${encodeURIComponent(sid)}/admin/rotate-secret`, { method: 'POST' });
+      toast('密钥已轮换');
+      await loadAdminView();
+    } catch (err) { toast(err.message, true); }
+  });
 });
 
-$('#btn-svc-restart').addEventListener('click', async () => {
-  try {
-    await api(`/api/v1/servers/${state.selectedId}/admin/service/restart`, { method: 'POST' });
-    toast('远端 easytier-server 已重启');
-  } catch (err) { toast(err.message, true); }
+$('#btn-svc-restart').addEventListener('click', async (e) => {
+  const sid = state.selectedId;
+  if (!sid) return;
+  await withBtnBusy(e.currentTarget, async () => {
+    try {
+      const res = await api(`/api/v1/servers/${encodeURIComponent(sid)}/admin/service/restart`, { method: 'POST' });
+      $('#admin-svc-state').textContent = `服务状态: ${res?.serviceState || 'restarted'}`;
+      toast('远端 easytier-server 已重启');
+    } catch (err) { toast(err.message, true); }
+  });
 });
 
 async function loadAdminLogs() {
-  if (!state.selectedId) return;
+  const sid = state.selectedId;
+  if (!sid) return;
+  const reqId = ++state.adminLogsReqId;
   try {
-    const res = await api(`/api/v1/servers/${state.selectedId}/admin/logs?lines=160`);
+    const res = await api(`/api/v1/servers/${encodeURIComponent(sid)}/admin/logs?lines=160`);
+    if (reqId !== state.adminLogsReqId || state.selectedId !== sid) return;
     $('#admin-server-logs').textContent = res.logs || '暂无日志';
   } catch (err) { toast(err.message, true); }
 }
 $('#btn-load-admin-logs').addEventListener('click', loadAdminLogs);
 
-$('#btn-save-raw-toml').addEventListener('click', async () => {
-  try {
-    await api(`/api/v1/servers/${state.selectedId}/admin/raw-config`, {
-      method: 'PUT',
-      body: JSON.stringify({ content: $('#raw-toml-editor').value, restart: true }),
-    });
-    toast('原始 TOML 已保存并重启');
-    await loadAdminView();
-  } catch (err) { toast(err.message, true); }
+$('#btn-save-raw-toml').addEventListener('click', async (e) => {
+  const sid = state.selectedId;
+  if (!sid) return;
+  await withBtnBusy(e.currentTarget, async () => {
+    try {
+      await api(`/api/v1/servers/${encodeURIComponent(sid)}/admin/raw-config`, {
+        method: 'PUT',
+        body: JSON.stringify({ content: $('#raw-toml-editor').value, restart: true }),
+      });
+      toast('原始 TOML 已保存并重启');
+      await loadAdminView();
+    } catch (err) { toast(err.message, true); }
+  });
 });
 
 $('#btn-toggle-live-flow')?.addEventListener('click', () => {
@@ -1044,13 +1490,36 @@ $('#btn-toggle-live-flow')?.addEventListener('click', () => {
   const btn = $('#btn-toggle-live-flow');
   btn.textContent = state.liveFlow ? '实时流转 3s · 开' : '实时流转 · 关';
   btn.classList.toggle('wb-btn-primary', state.liveFlow);
+  if (state.liveFlow) scheduleLivePoll(100);
 });
 
-setInterval(() => {
-  if (!state.liveFlow) return;
-  if (!$('#pane-mesh')?.classList.contains('is-active')) return;
-  if (!$('#mesh-sub-topo')?.classList.contains('is-active')) return;
-  if (currentItem()) refreshTopology();
-}, 3000);
+function shouldLivePoll() {
+  return state.liveFlow
+    && !document.hidden
+    && Boolean($('#pane-mesh')?.classList.contains('is-active'))
+    && Boolean($('#mesh-sub-topo')?.classList.contains('is-active'))
+    && Boolean(currentItem());
+}
 
-refreshServers().then(refreshTopology);
+function scheduleLivePoll(delayMs = 3000) {
+  clearTimeout(state.pollTimer);
+  state.pollTimer = setTimeout(async () => {
+    if (shouldLivePoll()) {
+      await refreshTopology({ silent: true });
+    }
+    if (!document.hidden && state.liveFlow) {
+      scheduleLivePoll(3000);
+    }
+  }, delayMs);
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && state.liveFlow) {
+    scheduleLivePoll(200);
+  }
+});
+
+refreshServers()
+  .then(() => refreshTopology())
+  .catch((err) => toast(err.message || String(err), true))
+  .finally(() => scheduleLivePoll(3000));
