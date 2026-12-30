@@ -2502,30 +2502,47 @@ window.__ModuleLoader__.load({
     }
 
     // ---------- DSH Plugin Detail Header Badge & Quick Actions ----------
-    function EtdeckDetailBadge() {
+    function isOwnBundleSubject(subject) {
+      return Boolean(subject && subject.kind === 'bundle' && subject.pkg && subject.pkg.name === PKG_NAME);
+    }
+
+    function EtdeckDetailBadgeInner() {
       ensureCSS();
       const store = useStore();
       useEffect(() => {
-        if (!store.meta) refreshAll();
+        if (!store.meta && !store.loading) refreshAll();
       }, []);
       const ready = Boolean(store.meta && store.meta.ready);
       const runningCount = store.items.filter((x) => x.runner && x.runner.running).length;
       return h('span', { className: `et-badge ${ready ? (runningCount > 0 ? 'et-badge-ok' : 'et-badge-info') : 'et-badge-subtle'}` },
         h('span', { className: `et-dot-sm ${ready ? (runningCount > 0 ? 'is-ok' : 'is-info') : 'is-subtle'}` }),
-        ready ? (runningCount > 0 ? `共享内网运行中 (${runningCount})` : '内核在线') : '内核未启动',
+        ready ? (runningCount > 0 ? `共享内网运行中 (${runningCount})` : '内核在线') : (store.meta ? '内核未启动' : '检测中…'),
       );
     }
 
-    function EtdeckDetailActions() {
+    function EtdeckDetailBadge({ subject } = {}) {
+      if (!isOwnBundleSubject(subject)) return null;
+      return h(EtdeckDetailBadgeInner);
+    }
+
+    function EtdeckDetailActionsInner() {
       ensureCSS();
       const store = useStore();
       const ready = Boolean(store.meta && store.meta.ready);
+      const safeTargetUrl = ready && typeof store.meta?.targetUrl === 'string' && /^https?:\/\//i.test(store.meta.targetUrl)
+        ? store.meta.targetUrl
+        : '';
       return h('div', { className: 'et-actions' },
-        h('button', { type: 'button', className: 'et-btn et-btn-xs', onClick: refreshAll }, '刷新状态'),
-        ready && store.meta?.targetUrl
-          ? h('a', { className: 'et-btn et-btn-xs', href: store.meta.targetUrl, target: '_blank', rel: 'noreferrer' }, '独立窗口')
+        h('button', { type: 'button', className: 'et-btn et-btn-xs', disabled: store.loading, onClick: refreshAll }, store.loading ? '刷新中…' : '刷新状态'),
+        safeTargetUrl
+          ? h('a', { className: 'et-btn et-btn-xs', href: safeTargetUrl, target: '_blank', rel: 'noopener noreferrer' }, '独立窗口')
           : null,
       );
+    }
+
+    function EtdeckDetailActions({ subject } = {}) {
+      if (!isOwnBundleSubject(subject)) return null;
+      return h(EtdeckDetailActionsInner);
     }
 
     // ---------- @wgq/workbench-ui Token-Bridged Stylesheet (DSH + Light/Dark + Mobile) ----------

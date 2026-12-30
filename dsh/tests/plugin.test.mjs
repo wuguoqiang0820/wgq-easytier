@@ -186,11 +186,22 @@ test('EtdeckBridge returns /meta and strictly strips DSH auth headers & Set-Cook
 test('dsh/client.js registers bundle console, detail badge, and detail actions slots', () => {
   const src = fs.readFileSync(path.join(ROOT, 'dsh', 'client.js'), 'utf8');
   let loadedMod = null;
+  let styleAppended = 0;
+  let fetchCalls = 0;
   const sandbox = {
     window: {
       __ModuleLoader__: {
         load(def) { loadedMod = def; },
       },
+    },
+    document: {
+      getElementById: () => null,
+      createElement: () => ({}),
+      head: { appendChild: () => { styleAppended += 1; } },
+    },
+    fetch: async () => {
+      fetchCalls += 1;
+      return { ok: true, status: 200, json: async () => ({ ok: true, data: {} }) };
     },
     console,
     setTimeout,
@@ -201,9 +212,9 @@ test('dsh/client.js registers bundle console, detail badge, and detail actions s
   assert.equal(loadedMod.id, 'dsh-etdeck');
 
   const fakeReact = {
-    createElement: () => null,
-    useState: (v) => [v, () => {}],
-    useEffect: () => {},
+    createElement: (type, props, ...children) => ({ type, props, children }),
+    useState: (v) => [typeof v === 'function' ? v() : v, () => {}],
+    useEffect: (fn) => { fn(); },
     useCallback: (fn) => fn,
     useRef: (v) => ({ current: v }),
   };
@@ -215,7 +226,7 @@ test('dsh/client.js registers bundle console, detail badge, and detail actions s
     slots: {
       inject(slotName, fn) { fn(); },
       register(meta, component) {
-        registered.push({ ...meta, hasComponent: typeof component === 'function' });
+        registered.push({ ...meta, component, hasComponent: typeof component === 'function' });
       },
     },
   };
@@ -227,6 +238,32 @@ test('dsh/client.js registers bundle console, detail badge, and detail actions s
     'plugins.detail.actions',
   ]);
   assert.ok(registered.every((r) => r.hasComponent));
+
+  const byName = Object.fromEntries(registered.map((r) => [r.name, r]));
+  assert.equal(byName['plugins.bundle.config'].key, 'dsh-etdeck');
+
+  const myBundle = { kind: 'bundle', pkg: { name: 'dsh-etdeck' } };
+  const otherBundle = { kind: 'bundle', pkg: { name: 'dsh-other' } };
+  const rowSubject = { kind: 'row', pkg: { name: 'dsh-etdeck' }, row: { rowId: 'etdeck' } };
+  const itemSubject = { kind: 'item', id: 'official-plugin' };
+
+  for (const slotName of ['plugins.detail.badge', 'plugins.detail.actions']) {
+    const comp = byName[slotName].component;
+    assert.equal(comp(), null, `${slotName} must return null when subject is omitted`);
+    assert.equal(comp({ subject: otherBundle }), null, `${slotName} must not render on other plugin bundle`);
+    assert.equal(comp({ subject: rowSubject }), null, `${slotName} must not render on row subject`);
+    assert.equal(comp({ subject: itemSubject }), null, `${slotName} must not render on official item subject`);
+  }
+  assert.equal(styleAppended, 0, 'foreign plugin pages must not inject dsh-etdeck CSS');
+  assert.equal(fetchCalls, 0, 'foreign plugin pages must not trigger /api/etdeck requests');
+
+  for (const slotName of ['plugins.detail.badge', 'plugins.detail.actions']) {
+    const wrapperEl = byName[slotName].component({ subject: myBundle });
+    assert.ok(wrapperEl && typeof wrapperEl.type === 'function', `${slotName} must render inner component for own bundle`);
+    const innerEl = wrapperEl.type();
+    assert.ok(innerEl && typeof innerEl.type === 'string', `${slotName} inner component must render DOM element`);
+  }
+  assert.equal(styleAppended, 1, 'own bundle page should inject CSS exactly once');
 });
 
 test('EtdeckBridge optional wgqAuth injection: exposes authHub in /meta and injects both SSH & Account+Password credentials cleanly', async () => {
