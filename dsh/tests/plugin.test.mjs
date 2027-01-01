@@ -574,3 +574,69 @@ test('renderSystemdUnit emits unquoted absolute WorkingDirectory and escapes $ i
   assert.doesNotMatch(unit, /^WorkingDirectory="/m);
   assert.match(unit, /^ExecStart="\/home\/user\/\.etdeck\/bin\/etdeck" serve --addr "127\.0\.0\.1:18510" --home "\/home\/user\/\.etdeck\$\$prod"$/m);
 });
+
+test('EtdeckBridge persists custom port usage notes via /port-notes and rejects forbidden keys', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'etdeck-port-notes-'));
+  let routeHandler = null;
+  const ctx = {
+    get(svc) {
+      if (svc === 'webServer') {
+        return { register(def) { routeHandler = def.handler; return () => { routeHandler = null; }; } };
+      }
+      return null;
+    },
+  };
+  const bridge = new EtdeckBridge(ctx, { dataDir: tmpDir, targetUrl: 'http://127.0.0.1:18510' });
+  bridge.start();
+
+  try {
+    const emptyRes = await invokeHandler(routeHandler, { method: 'GET', url: '/api/etdeck/port-notes' });
+    assert.equal(emptyRes.status, 200);
+    assert.deepEqual(emptyRes.body.data, {});
+
+    const saveRes = await invokeHandler(routeHandler, {
+      method: 'PUT',
+      url: '/api/etdeck/port-notes',
+      body: { scope: 'srv_1', key: 'listener:18083', note: 'wgq-mesh 公网组网与打洞中继口' },
+    });
+    assert.equal(saveRes.status, 200);
+    assert.equal(saveRes.body.data.srv_1['listener:18083'], 'wgq-mesh 公网组网与打洞中继口');
+
+    const clearRes = await invokeHandler(routeHandler, {
+      method: 'PUT',
+      url: '/api/etdeck/port-notes',
+      body: { scope: 'srv_1', key: 'listener:18083', note: '  ' },
+    });
+    assert.equal(clearRes.status, 200);
+    assert.deepEqual(clearRes.body.data, {});
+
+    const [r1, r2] = await Promise.all([
+      invokeHandler(routeHandler, {
+        method: 'PUT',
+        url: '/api/etdeck/port-notes',
+        body: { scope: 'srv_1', key: 'listener:18083', note: '第一行\r\n第二行' },
+      }),
+      invokeHandler(routeHandler, {
+        method: 'PUT',
+        url: '/api/etdeck/port-notes',
+        body: { scope: 'srv_1', key: 'hub:18500', note: '远程控制面' },
+      }),
+    ]);
+    assert.equal(r1.status, 200);
+    assert.equal(r2.status, 200);
+    assert.equal(r1.body.data.srv_1['listener:18083'], '第一行 第二行');
+    const strayTmp = fs.readdirSync(tmpDir).filter((f) => f.endsWith('.tmp'));
+    assert.deepEqual(strayTmp, []);
+
+    const badRes = await invokeHandler(routeHandler, {
+      method: 'PUT',
+      url: '/api/etdeck/port-notes',
+      body: { scope: 'constructor', key: 'listener:18083', note: 'bad' },
+    });
+    assert.equal(badRes.status, 400);
+    assert.equal(badRes.body.ok, false);
+  } finally {
+    bridge.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

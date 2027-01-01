@@ -34,6 +34,10 @@ const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '
 export const API_PREFIX = '/api/etdeck';
 const DEFAULT_TARGET_URL = 'http://127.0.0.1:18510';
 const SYSTEMD_UNIT_NAME = 'etdeck.service';
+const PORT_NOTES_FILE = 'port-notes.json';
+const FORBIDDEN_NOTE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MAX_PORT_NOTE_SCOPES = 200;
+const MAX_PORT_NOTES_PER_SCOPE = 500;
 const AUTH_CONSUMER_ID = 'dsh-etdeck';
 const MAX_KEY_FILE_BYTES = 64 * 1024;
 const MAX_HEALTH_BODY_BYTES = 16 * 1024;
@@ -319,6 +323,80 @@ export class EtdeckBridge {
 
   _unitPath() {
     return path.join(os.homedir(), '.config', 'systemd', 'user', SYSTEMD_UNIT_NAME);
+  }
+
+  _portNotesPath() {
+    return path.join(this.dataDir, PORT_NOTES_FILE);
+  }
+
+  readPortNotes() {
+    const out = Object.create(null);
+    try {
+      const raw = fs.readFileSync(this._portNotesPath(), 'utf8');
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        for (const [scope, entries] of Object.entries(parsed)) {
+          if (!scope || FORBIDDEN_NOTE_KEYS.has(scope) || !entries || typeof entries !== 'object' || Array.isArray(entries)) {
+            continue;
+          }
+          const cleanEntries = Object.create(null);
+          for (const [k, v] of Object.entries(entries)) {
+            if (!k || FORBIDDEN_NOTE_KEYS.has(k) || typeof v !== 'string') continue;
+            const trimmed = v.trim().slice(0, 240);
+            if (trimmed) cleanEntries[k] = trimmed;
+          }
+          if (Object.keys(cleanEntries).length) {
+            out[scope] = cleanEntries;
+          }
+        }
+      }
+    } catch {}
+    return JSON.parse(JSON.stringify(out));
+  }
+
+  updatePortNote(patch = {}) {
+    const scope = String(patch?.scope || '').trim();
+    const key = String(patch?.key || '').trim();
+    const note = String(patch?.note ?? '').replace(/[\r\n\0]+/g, ' ').trim();
+    if (!scope || scope.length > 128 || /[\r\n\0]/.test(scope) || FORBIDDEN_NOTE_KEYS.has(scope)) {
+      throw new Error('无效的服务器作用域标识');
+    }
+    if (!key || key.length > 128 || /[\r\n\0]/.test(key) || FORBIDDEN_NOTE_KEYS.has(key)) {
+      throw new Error('无效的端口标识');
+    }
+    if (note.length > 240) {
+      throw new Error('端口用途说明不能超过 240 个字符');
+    }
+    const all = this.readPortNotes();
+    const existedScope = Boolean(all[scope] && typeof all[scope] === 'object');
+    const bucket = existedScope ? { ...all[scope] } : {};
+    if (note) {
+      if (!existedScope && Object.keys(all).length >= MAX_PORT_NOTE_SCOPES) {
+        throw new Error(`端口用途作用域数量已达上限 (${MAX_PORT_NOTE_SCOPES})`);
+      }
+      if (!Object.prototype.hasOwnProperty.call(bucket, key) && Object.keys(bucket).length >= MAX_PORT_NOTES_PER_SCOPE) {
+        throw new Error(`单服务器端口用途备注数量已达上限 (${MAX_PORT_NOTES_PER_SCOPE})`);
+      }
+      bucket[key] = note;
+    } else {
+      delete bucket[key];
+    }
+    if (Object.keys(bucket).length) {
+      all[scope] = bucket;
+    } else {
+      delete all[scope];
+    }
+    fs.mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
+    const notesPath = this._portNotesPath();
+    const tmpPath = `${notesPath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    try {
+      fs.writeFileSync(tmpPath, `${JSON.stringify(all, null, 2)}\n`, { mode: 0o600 });
+      fs.renameSync(tmpPath, notesPath);
+    } catch (err) {
+      try { fs.unlinkSync(tmpPath); } catch {}
+      throw err;
+    }
+    return all;
   }
 
   _probeHealth() {
@@ -1060,6 +1138,19 @@ export class EtdeckBridge {
     try {
       if (subPath === '/meta' && req.method === 'GET') {
         this._sendJson(res, 200, { ok: true, data: await this.getMeta() });
+        return;
+      }
+      if (subPath === '/port-notes' && req.method === 'GET') {
+        this._sendJson(res, 200, { ok: true, data: this.readPortNotes() });
+        return;
+      }
+      if (subPath === '/port-notes' && (req.method === 'PUT' || req.method === 'POST')) {
+        try {
+          const body = await this._readJsonBody(req, 64 * 1024);
+          this._sendJson(res, 200, { ok: true, data: this.updatePortNote(body) });
+        } catch (err) {
+          this._sendJson(res, 400, { ok: false, error: err?.message || '无效的端口备注请求' });
+        }
         return;
       }
       if (subPath === '/service/bootstrap' && req.method === 'POST') {

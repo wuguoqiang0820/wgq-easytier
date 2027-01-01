@@ -16,6 +16,7 @@ window.__ModuleLoader__.load({
       items: [],
       selectedId: '',
       topoMap: {},
+      portNotes: {},
       loading: false,
       error: '',
       toast: null,
@@ -74,8 +75,12 @@ window.__ModuleLoader__.load({
         shared.error = '';
         emit();
         try {
-          const meta = await apiFetch(`${BASE}/meta`);
+          const [meta, portNotes] = await Promise.all([
+            apiFetch(`${BASE}/meta`),
+            apiFetch(`${BASE}/port-notes`).catch(() => ({})),
+          ]);
           shared.meta = meta;
+          shared.portNotes = (portNotes && typeof portNotes === 'object') ? portNotes : {};
           if (meta && meta.ready) {
             const srvRes = await apiFetch(`${API}/servers`);
             shared.items = srvRes.items || [];
@@ -96,6 +101,16 @@ window.__ModuleLoader__.load({
         }
       })();
       return refreshAllInFlight;
+    }
+
+    async function savePortNote(scope, key, note) {
+      const nextNotes = await apiFetch(`${BASE}/port-notes`, {
+        method: 'PUT',
+        body: { scope, key, note },
+      });
+      shared.portNotes = (nextNotes && typeof nextNotes === 'object') ? nextNotes : {};
+      emit();
+      return shared.portNotes;
     }
 
     async function refreshTopology(serverId, opts = {}) {
@@ -510,6 +525,200 @@ window.__ModuleLoader__.load({
       return ports.size ? Array.from(ports).map((p) => `:${p}`).join(' / ') : ':11010';
     }
 
+    function parseEasyTierListeners(listeners, fallbackMappings = []) {
+      const byPort = new Map();
+      const addEntry = (proto, port) => {
+        const p = String(port || '').trim();
+        if (!p || !/^\d+$/.test(p)) return;
+        const up = String(proto || 'tcp').toUpperCase();
+        if (!byPort.has(p)) byPort.set(p, new Set());
+        byPort.get(p).add(up);
+      };
+      (listeners || []).forEach((l) => {
+        const m = String(l || '').trim().match(/^(tcp|udp|ws|wss|wg|quic):\/\/[^/]+:(\d+)/i);
+        if (m) addEntry(m[1], m[2]);
+      });
+      if (byPort.size === 0) {
+        (fallbackMappings || []).forEach((m) => {
+          const idx = String(m.remoteAddr || '').lastIndexOf(':');
+          if (idx > 0) addEntry(m.scheme || 'tcp', String(m.remoteAddr).slice(idx + 1));
+        });
+      }
+      return Array.from(byPort.entries())
+        .sort((a, b) => Number(a[0]) - Number(b[0]))
+        .map(([port, protos]) => ({ port, protos: Array.from(protos).sort() }));
+    }
+
+    function inferEasyTierForwardPurpose(fwd, peerNameByIp) {
+      const dstStr = String(fwd?.dstAddr || '').trim();
+      const idx = dstStr.lastIndexOf(':');
+      const dstIp = idx > 0 ? dstStr.slice(0, idx) : dstStr;
+      const dstPort = idx > 0 ? Number(dstStr.slice(idx + 1)) : 0;
+      const comment = String(fwd?.comment || '').trim();
+      const low = comment.toLowerCase();
+      const hostName = (peerNameByIp && peerNameByIp.get(dstIp)) || '';
+
+      let svc = '';
+      if (dstPort === 22 || low.includes('ssh')) svc = 'SSH 远程登录';
+      else if (dstPort === 6768 || low.includes('orca') || low.includes('runtime')) svc = 'Orca 远程 Runtime';
+      else if (dstPort === 21118 || dstPort === 21116 || low.includes('rustdesk')) svc = 'RustDesk 远程直连';
+      else if (dstPort === 3389 || low.includes('rdp')) svc = 'Windows RDP 远程桌面';
+      else if (dstPort === 5432 || low.includes('pg') || low.includes('postgres')) svc = 'PostgreSQL 数据库';
+      else if (dstPort === 19000 || dstPort === 19001 || dstPort === 9000 || low.includes('minio') || low.includes('s3')) svc = 'MinIO 对象存储';
+      else if (dstPort === 3306 || low.includes('mysql')) svc = 'MySQL 数据库';
+      else if (dstPort === 6379 || low.includes('redis')) svc = 'Redis 缓存';
+      else if (dstPort === 80 || dstPort === 443 || low.includes('web') || low.includes('http')) svc = 'Web / HTTP 服务';
+      else svc = `${String(fwd?.proto || 'tcp').toUpperCase()} 内网端口转发`;
+
+      return {
+        service: svc,
+        hostName,
+        summary: hostName ? `${svc} · ${hostName}` : svc,
+      };
+    }
+
+    function buildEasyTierInfraPorts(server, runner, topo, meta, serverNotes = {}) {
+      const rows = [];
+      const add = (key, scopeLabel, scopeBadge, proto, addr, copyValue, defaultPurpose, stateText, stateBadge) => {
+        const customNote = String(serverNotes[key] || '').trim();
+        rows.push({
+          key,
+          scopeLabel,
+          scopeBadge,
+          proto,
+          addr,
+          copyValue: String(copyValue || addr),
+          defaultPurpose,
+          customNote,
+          purpose: customNote || defaultPurpose,
+          isCustom: Boolean(customNote),
+          stateText,
+          stateBadge,
+        });
+      };
+
+      const remoteHost = server.host || '-';
+      const bypassMappings = (runner?.bypassMappings && runner.bypassMappings.length ? runner.bypassMappings : topo?.host?.bypassMappings) || [];
+      const remoteListeners = topo?.remote?.topology?.node?.listeners || [];
+      const parsedListeners = parseEasyTierListeners(remoteListeners, bypassMappings);
+
+      if (parsedListeners.length) {
+        parsedListeners.forEach(({ port, protos }) => {
+          const protoStr = protos.join(' / ');
+          const isWs = protos.every((p) => p === 'WS' || p === 'WSS');
+          add(
+            `listener:${port}`,
+            '远端公网',
+            'et-badge-warn',
+            protoStr,
+            `${remoteHost}:${port}`,
+            `${remoteHost}:${port}`,
+            isWs
+              ? 'EasyTier WebSocket 组网/中继监听口（穿透严格防火墙环境）'
+              : 'EasyTier 公网组网、P2P 打洞信令与中继端口（仅放行白名单内网，请勿与 FRP 允许端口冲突）',
+            topo?.remote?.serviceState === 'active' || runner?.running ? '监听中' : '待同步',
+            topo?.remote?.serviceState === 'active' || runner?.running ? 'et-badge-ok' : 'et-badge-subtle',
+          );
+        });
+      } else {
+        add(
+          'listener:default',
+          '远端公网',
+          'et-badge-warn',
+          'TCP / UDP',
+          `${remoteHost}:11010`,
+          `${remoteHost}:11010`,
+          'EasyTier 公网组网与中继端口（加入内网后显示实时监听端口）',
+          '待同步',
+          'et-badge-subtle',
+        );
+      }
+
+      const hubPort = Number(server.hubPort || 18500);
+      add(
+        `hub:${hubPort}`,
+        '远端公网',
+        'et-badge-info',
+        'HTTPS',
+        `${remoteHost}:${hubPort}`,
+        `${remoteHost}:${hubPort}`,
+        'EasyTier 远程 Hub 控制面（独立账号登录、密钥轮换与配置下发，绝不复用 DSH 登录）',
+        server.loggedIn ? '已登录' : '未登录',
+        server.loggedIn ? 'et-badge-ok' : 'et-badge-warn',
+      );
+
+      add(
+        'remote:rpc',
+        '远端本机',
+        'et-badge-subtle',
+        'RPC',
+        '127.0.0.1:15888',
+        '127.0.0.1:15888',
+        '远端 easytier-core 拓扑与节点状态查询口（仅远端服务器本机回环访问）',
+        '仅远端本机',
+        'et-badge-subtle',
+      );
+
+      let etdeckAddr = topo?.host?.etdeckAddr || '127.0.0.1:18510';
+      if (!topo?.host?.etdeckAddr && meta?.targetUrl) {
+        try {
+          const u = new URL(meta.targetUrl);
+          etdeckAddr = `${u.hostname}:${u.port || (u.protocol === 'https:' ? '443' : '80')}`;
+        } catch {}
+      }
+      add(
+        'local:etdeck',
+        '本机回环',
+        'et-badge-subtle',
+        'HTTP',
+        etdeckAddr,
+        etdeckAddr,
+        '本机 ETDeck Web/API 控制台与 30s 配置热同步守护服务（仅限本机访问）',
+        meta?.ready ? '运行中' : '未就绪',
+        meta?.ready ? 'et-badge-ok' : 'et-badge-warn',
+      );
+
+      const socks5Addr = (runner?.running ? runner?.socks5Proxy : server.localSocks5Proxy) || '';
+      if (socks5Addr) {
+        const cleanSocks = socks5Addr.replace(/^socks5:\/\//i, '');
+        add(
+          'local:socks5',
+          '本机回环',
+          'et-badge-info',
+          'SOCKS5',
+          cleanSocks,
+          cleanSocks,
+          'No-TUN 全局内网 SOCKS5 代理入口（浏览器/终端经此访问整个虚拟内网）',
+          runner?.running ? '生效中' : '待入网生效',
+          runner?.running ? 'et-badge-ok' : 'et-badge-info',
+        );
+      }
+
+      const seenBypassKeys = new Map();
+      bypassMappings.forEach((m) => {
+        const scheme = String(m.scheme || 'tcp').toUpperCase();
+        const localAddr = String(m.localAddr || '-');
+        const remoteAddr = String(m.remoteAddr || '-');
+        const baseKey = `bypass:${scheme.toLowerCase()}:${remoteAddr}`;
+        const dupCount = (seenBypassKeys.get(baseKey) || 0) + 1;
+        seenBypassKeys.set(baseKey, dupCount);
+        const stableKey = dupCount === 1 ? baseKey : `${baseKey}#${dupCount}`;
+        add(
+          stableKey,
+          '本机绕过口',
+          'et-badge-subtle',
+          scheme,
+          localAddr,
+          localAddr,
+          `物理网卡直出回环转发口（绕开系统代理 TUN，直连远端 ${remoteAddr}）`,
+          runner?.running ? '转发中' : '待启动',
+          runner?.running ? 'et-badge-ok' : 'et-badge-subtle',
+        );
+      });
+
+      return rows;
+    }
+
     function MeshFlowDiagram({ server, runner, topo, livePoll, onToggleLive }) {
       const host = topo?.host || {};
       const localPeers = topo?.local?.peers || [];
@@ -759,7 +968,7 @@ window.__ModuleLoader__.load({
     }
 
     // ---------- Tab 1: Shared Mesh Workspace ----------
-    function MeshTab({ items, selectedId, topoMap, onSelect, onOpenLogin }) {
+    function MeshTab({ items, selectedId, topoMap, meta, portNotes, onSelect, onOpenLogin }) {
       const [subtab, setSubtab] = useState('topo');
       const [livePoll, setLivePoll] = useState(true);
       const [busyId, setBusyId] = useState('');
@@ -775,6 +984,8 @@ window.__ModuleLoader__.load({
       const [ipBusy, setIpBusy] = useState(false);
       const [fwdModal, setFwdModal] = useState(null); // { hostname, targetIp, proto, bindHost, localPort, remotePort, comment }
       const [fwdBusy, setFwdBusy] = useState(false);
+      const [noteModal, setNoteModal] = useState(null); // { mode: 'infra' | 'forward', key?, fwdIdx?, title, autoPurpose, value }
+      const [noteBusy, setNoteBusy] = useState(false);
 
       const active = items.find((x) => x.server.id === selectedId) || items[0] || null;
       const activeId = active?.server.id || '';
@@ -798,6 +1009,7 @@ window.__ModuleLoader__.load({
         setPwModal(false);
         setIpModal(null);
         setFwdModal(null);
+        setNoteModal(null);
         clearMeshTimers();
         if (activeId) refreshTopology(activeId);
         return () => clearMeshTimers();
@@ -1179,6 +1391,41 @@ window.__ModuleLoader__.load({
         }
       };
 
+      const submitNoteModal = async (e, forceClear = false) => {
+        if (e) e.preventDefault();
+        if (!active || !noteModal) return;
+        const nextVal = forceClear ? '' : String(noteModal.value || '').replace(/[\r\n\0]+/g, ' ').trim();
+        setNoteBusy(true);
+        try {
+          if (noteModal.mode === 'infra') {
+            await savePortNote(active.server.id, noteModal.key, nextVal);
+            showToast(nextVal ? '端口用途说明已保存' : '已清除自定义备注，恢复默认说明');
+          } else if (noteModal.mode === 'forward') {
+            const existing = Array.isArray(active.server.localPortForwards) ? active.server.localPortForwards : [];
+            if (noteModal.fwdIdx < 0 || noteModal.fwdIdx >= existing.length) {
+              throw new Error('转发规则已变化，请刷新后重试');
+            }
+            const nextFwds = existing.map((item, i) => (i === noteModal.fwdIdx ? { ...item, comment: nextVal } : item));
+            const res = await apiFetch(`${API}/servers/${encodeURIComponent(active.server.id)}/mesh/prefs`, {
+              method: 'PUT',
+              body: { localPortForwards: nextFwds },
+            });
+            setPortForwards(nextFwds.map((x) => `${x.proto || 'tcp'},${x.bindAddr},${x.dstAddr}${x.comment ? ',' + x.comment : ''}`).join('\n'));
+            if (res?.reloadError) {
+              showToast(`用途备注已保存，但热重载失败: ${res.reloadError}`, 'err');
+            } else {
+              showToast('端口转发用途备注已保存');
+            }
+            await refreshAll();
+          }
+          setNoteModal(null);
+        } catch (err) {
+          showToast(err.message, 'err');
+        } finally {
+          setNoteBusy(false);
+        }
+      };
+
       const changePassword = async (e) => {
         e.preventDefault();
         if (!active) return;
@@ -1254,6 +1501,16 @@ window.__ModuleLoader__.load({
         });
       });
       const directCount = peers.filter((p) => p.isDirectP2p).length;
+      const peerNameByIp = new Map();
+      mergedRows.forEach((row) => {
+        if (row.ipv4 && row.ipv4 !== '-' && row.hostname && row.hostname !== '-') {
+          peerNameByIp.set(row.ipv4, row.hostname);
+        }
+      });
+      const serverNotes = (portNotes && portNotes[s.id]) || {};
+      const liveRunner = topo.runner ? { ...topo.runner, running: Boolean(r.running) } : r;
+      const infraPorts = buildEasyTierInfraPorts(s, liveRunner, topo, meta, serverNotes);
+      const totalPortItems = infraPorts.length + (s.localPortForwards || []).length;
       const fwdCountByIp = new Map();
       (s.localPortForwards || []).forEach((f) => {
         const ip = splitHostPort(f.dstAddr).host;
@@ -1342,6 +1599,7 @@ window.__ModuleLoader__.load({
 
           h('div', { className: 'et-subtabs' },
             h('button', { type: 'button', className: `et-subtab${subtab === 'topo' ? ' is-active' : ''}`, onClick: () => setSubtab('topo') }, `共享内网拓扑 (${peers.length})`),
+            h('button', { type: 'button', className: `et-subtab${subtab === 'ports' ? ' is-active' : ''}`, onClick: () => setSubtab('ports') }, `端口用途 (${totalPortItems})`),
             h('button', { type: 'button', className: `et-subtab${subtab === 'prefs' ? ' is-active' : ''}`, onClick: () => setSubtab('prefs') }, '本机接入与子网共享'),
             h('button', { type: 'button', className: `et-subtab${subtab === 'logs' ? ' is-active' : ''}`, onClick: () => setSubtab('logs') }, '本机运行日志'),
           ),
@@ -1439,7 +1697,7 @@ window.__ModuleLoader__.load({
                 h('table', { className: 'et-table' },
                   h('thead', null,
                     h('tr', null,
-                      h('th', null, '备注 / 协议'),
+                      h('th', null, '用途 / 备注'),
                       h('th', null, '本地监听地址'),
                       h('th', null, '本地监听端口'),
                       h('th', null, '目标虚拟 IP'),
@@ -1457,12 +1715,20 @@ window.__ModuleLoader__.load({
                           const enabled = s.localAutoRestoreForwards !== false;
                           const localEntry = `${bind.host}:${bind.port}`;
                           const bindHint = bind.host === '0.0.0.0' ? '局域网可达' : '仅本机';
+                          const inferred = inferEasyTierForwardPurpose(f, peerNameByIp);
+                          const customComment = String(f.comment || '').trim();
                           return h('tr', { key: `fwd-${idx}-${f.bindAddr}-${f.dstAddr}` },
                             h('td', null,
                               h('div', { className: 'et-row' },
-                                h('span', { className: 'et-strong' }, f.comment || `规则 #${idx + 1}`),
+                                h('span', { className: 'et-strong' }, customComment || inferred.summary),
                                 h('span', { className: 'et-badge et-badge-subtle et-mono' }, String(f.proto || 'tcp').toUpperCase()),
                               ),
+                              customComment
+                                ? h('div', { className: 'et-row et-xs et-muted' },
+                                    h('span', { className: 'et-badge et-badge-info' }, inferred.service),
+                                    inferred.hostName ? h('span', null, inferred.hostName) : null,
+                                  )
+                                : null,
                             ),
                             h('td', null,
                               h('div', { className: 'et-row' },
@@ -1481,6 +1747,150 @@ window.__ModuleLoader__.load({
                             h('td', null,
                               h('div', { className: 'et-actions' },
                                 h('button', { type: 'button', className: 'et-btn et-btn-ghost et-btn-xs', onClick: () => copyText(localEntry) }, `复制 ${localEntry}`),
+                                h('button', {
+                                  type: 'button',
+                                  className: 'et-btn et-btn-ghost et-btn-xs',
+                                  onClick: () => setNoteModal({
+                                    mode: 'forward',
+                                    fwdIdx: idx,
+                                    title: `编辑转发端口 :${bind.port} → ${f.dstAddr} 用途备注`,
+                                    autoPurpose: inferred.summary,
+                                    value: f.comment || '',
+                                  }),
+                                }, '编辑用途'),
+                                h('button', { type: 'button', className: 'et-btn et-btn-danger et-btn-xs', onClick: () => removeForwardRule(idx) }, '删除'),
+                              ),
+                            ),
+                          );
+                        }),
+                  ),
+                ),
+              ),
+            ),
+          ) : null,
+
+          subtab === 'ports' ? h('div', { className: 'et-stack' },
+            h('div', { className: 'et-subcard et-stack' },
+              h('div', { className: 'et-row et-between' },
+                h('div', null,
+                  h('div', { className: 'et-strong' }, 'EasyTier 服务端与本机基础端口用途'),
+                  h('div', { className: 'et-xs et-muted' }, '清晰区分远端公网监听口、Hub 控制面、远端 RPC 及本机回环入口，避免与 FRP 等服务端口冲突。'),
+                ),
+                h('span', { className: 'et-badge et-badge-subtle et-mono' }, `${infraPorts.length} 个基础端口`),
+              ),
+              h('div', { className: 'et-table-wrap et-scroll-table' },
+                h('table', { className: 'et-table' },
+                  h('thead', null,
+                    h('tr', null,
+                      h('th', null, '归属'),
+                      h('th', null, '协议 / 地址'),
+                      h('th', null, '端口用途'),
+                      h('th', null, '状态'),
+                      h('th', null, '操作'),
+                    ),
+                  ),
+                  h('tbody', null,
+                    infraPorts.map((ip) => h('tr', { key: ip.key },
+                      h('td', null, h('span', { className: `et-badge ${ip.scopeBadge}` }, ip.scopeLabel)),
+                      h('td', null,
+                        h('div', { className: 'et-row' },
+                          h('span', { className: 'et-badge et-badge-subtle et-mono' }, ip.proto),
+                          h('span', { className: 'et-mono et-strong' }, ip.addr),
+                        ),
+                      ),
+                      h('td', null,
+                        h('div', { className: 'et-xs' }, ip.purpose),
+                        ip.isCustom ? h('span', { className: 'et-badge et-badge-info' }, '自定义备注') : null,
+                      ),
+                      h('td', null, h('span', { className: `et-badge ${ip.stateBadge}` }, ip.stateText)),
+                      h('td', null,
+                        h('div', { className: 'et-actions' },
+                          h('button', { type: 'button', className: 'et-btn et-btn-ghost et-btn-xs', onClick: () => copyText(ip.copyValue) }, '复制地址'),
+                          h('button', {
+                            type: 'button',
+                            className: 'et-btn et-btn-ghost et-btn-xs',
+                            onClick: () => setNoteModal({
+                              mode: 'infra',
+                              key: ip.key,
+                              title: `编辑基础端口 ${ip.addr} 用途`,
+                              autoPurpose: ip.defaultPurpose,
+                              value: ip.customNote,
+                            }),
+                          }, '编辑用途'),
+                        ),
+                      ),
+                    )),
+                  ),
+                ),
+              ),
+            ),
+
+            h('div', { className: 'et-subcard et-stack' },
+              h('div', { className: 'et-row et-between' },
+                h('div', null,
+                  h('div', { className: 'et-strong' }, '本机业务端口转发用途（No-TUN 映射清单）'),
+                  h('div', { className: 'et-xs et-muted' }, '自动根据目标服务端口与对端主机名识别用途，点击「编辑用途」可直接修改持久化备注。'),
+                ),
+                h('span', { className: `et-badge ${s.localAutoRestoreForwards !== false ? 'et-badge-ok' : 'et-badge-warn'}` },
+                  `${(s.localPortForwards || []).length} 条转发 · ${s.localAutoRestoreForwards !== false ? '自动恢复开' : '已暂停'}`),
+              ),
+              h('div', { className: 'et-table-wrap et-scroll-table' },
+                h('table', { className: 'et-table' },
+                  h('thead', null,
+                    h('tr', null,
+                      h('th', null, '本地入口'),
+                      h('th', null, '目标节点 / 端口'),
+                      h('th', null, '端口用途与备注'),
+                      h('th', null, '状态'),
+                      h('th', null, '操作'),
+                    ),
+                  ),
+                  h('tbody', null,
+                    !(s.localPortForwards || []).length
+                      ? h('tr', null, h('td', { colSpan: 5, className: 'et-center et-muted et-xs' }, '暂无本机业务端口转发，可在「共享内网拓扑」点击节点右侧「转发」快速添加。'))
+                      : (s.localPortForwards || []).map((f, idx) => {
+                          const bind = splitHostPort(f.bindAddr);
+                          const dst = splitHostPort(f.dstAddr);
+                          const enabled = s.localAutoRestoreForwards !== false;
+                          const localEntry = `${bind.host}:${bind.port}`;
+                          const inferred = inferEasyTierForwardPurpose(f, peerNameByIp);
+                          const customComment = String(f.comment || '').trim();
+                          return h('tr', { key: `pview-${idx}-${f.bindAddr}-${f.dstAddr}` },
+                            h('td', null,
+                              h('div', { className: 'et-row' },
+                                h('span', { className: 'et-badge et-badge-subtle et-mono' }, String(f.proto || 'tcp').toUpperCase()),
+                                h('span', { className: 'et-mono et-strong' }, localEntry),
+                              ),
+                            ),
+                            h('td', null,
+                              h('div', { className: 'et-mono et-xs' }, f.dstAddr),
+                              inferred.hostName ? h('div', { className: 'et-xs et-muted' }, inferred.hostName) : null,
+                            ),
+                            h('td', null,
+                              h('div', { className: 'et-row' },
+                                h('span', { className: 'et-xs et-strong' }, customComment || inferred.summary),
+                                h('span', { className: 'et-badge et-badge-info' }, inferred.service),
+                              ),
+                            ),
+                            h('td', null,
+                              enabled
+                                ? h('span', { className: `et-badge ${r.running ? 'et-badge-ok' : 'et-badge-info'}` }, r.running ? '生效中' : '待入网生效')
+                                : h('span', { className: 'et-badge et-badge-warn' }, '已暂停'),
+                            ),
+                            h('td', null,
+                              h('div', { className: 'et-actions' },
+                                h('button', { type: 'button', className: 'et-btn et-btn-ghost et-btn-xs', onClick: () => copyText(localEntry) }, '复制入口'),
+                                h('button', {
+                                  type: 'button',
+                                  className: 'et-btn et-btn-ghost et-btn-xs',
+                                  onClick: () => setNoteModal({
+                                    mode: 'forward',
+                                    fwdIdx: idx,
+                                    title: `编辑转发端口 :${bind.port} → ${f.dstAddr} 用途备注`,
+                                    autoPurpose: inferred.summary,
+                                    value: f.comment || '',
+                                  }),
+                                }, '编辑用途'),
                                 h('button', { type: 'button', className: 'et-btn et-btn-danger et-btn-xs', onClick: () => removeForwardRule(idx) }, '删除'),
                               ),
                             ),
@@ -1649,6 +2059,32 @@ window.__ModuleLoader__.load({
                 h('div', { className: 'et-xs et-muted' }, '控制当前服务器下所有端口转发规则的生效与自动恢复；关闭将暂停该服务器全部转发规则。'),
               ),
               h(Switch, { checked: fwdModal.persistAutoRestore !== false, onChange: (v) => setFwdModal({ ...fwdModal, persistAutoRestore: v }), label: '切换服务器持久化端口转发' }),
+            ),
+          ),
+        ) : null,
+
+        noteModal ? h(Modal, {
+          title: noteModal.title || '编辑端口用途',
+          subtitle: noteModal.autoPurpose ? `自动识别：${noteModal.autoPurpose}` : '保存后将持久化记录端口用途',
+          onClose: () => { if (!noteBusy) setNoteModal(null); },
+          footer: [
+            noteModal.mode === 'infra' && noteModal.value
+              ? h('button', { key: 'rst', type: 'button', className: 'et-btn et-btn-ghost', disabled: noteBusy, onClick: () => submitNoteModal(null, true) }, '恢复默认')
+              : null,
+            h('button', { key: 'c', type: 'button', className: 'et-btn', disabled: noteBusy, onClick: () => setNoteModal(null) }, '取消'),
+            h('button', { key: 's', type: 'submit', form: 'dshEtdeckPortNoteForm', className: 'et-btn et-btn-primary', disabled: noteBusy }, noteBusy ? '保存中...' : '保存用途'),
+          ],
+        },
+          h('form', { id: 'dshEtdeckPortNoteForm', className: 'et-stack', onSubmit: (e) => submitNoteModal(e, false) },
+            h('div', { className: 'et-field' },
+              h('label', { className: 'et-label' }, noteModal.mode === 'infra' ? '自定义端口用途说明（留空恢复默认）' : '转发备注 / 用途说明'),
+              h('input', {
+                className: 'et-input',
+                maxLength: 240,
+                placeholder: noteModal.autoPurpose || '例如：RedmiBook SSH 直连',
+                value: noteModal.value,
+                onChange: (e) => setNoteModal((prev) => (prev ? { ...prev, value: e.target.value } : null)),
+              }),
             ),
           ),
         ) : null,
@@ -2223,6 +2659,13 @@ window.__ModuleLoader__.load({
           h('div', { className: 'et-field' },
             h('label', { className: 'et-label' }, '监听协议与端口（逗号分隔，建议保留 UDP + TCP + WS）'),
             h('input', { className: 'et-input et-mono', value: cfg.listenersText || '', onChange: (e) => setCfg({ ...cfg, listenersText: e.target.value }) }),
+            h('div', { className: 'et-xs et-muted' }, (() => {
+              const items = parseEasyTierListeners(String(cfg.listenersText || '').split(',').map((x) => x.trim()).filter(Boolean));
+              const hubPort = Number(active?.server?.hubPort || 18500);
+              const parts = items.map((it) => `:${it.port} (${it.protos.join('/')} 组网与中继)`);
+              parts.push(`:${hubPort} (HTTPS Hub 控制面)`);
+              return `当前服务端占用端口：${parts.join(' · ')} — 请确保云安全组放行且不与 FRP 允许端口池重叠。`;
+            })()),
           ),
           h('div', { className: 'et-grid-2' },
             h('div', { className: 'et-field' },
@@ -2470,6 +2913,8 @@ window.__ModuleLoader__.load({
             items: store.items,
             selectedId: store.selectedId,
             topoMap: store.topoMap,
+            meta: store.meta,
+            portNotes: store.portNotes,
             onSelect: (id) => { shared.selectedId = id; emit(); },
             onOpenLogin: () => setLoginOpen(true),
           }) : null,
