@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -258,5 +259,77 @@ func TestWebAPIEndToEndIndependentAuth(t *testing.T) {
 	webSrv.ServeHTTP(rr2, req2)
 	if rr2.Code != http.StatusOK {
 		t.Fatalf("expected 200 with double-submit CSRF cookie+header, got %d", rr2.Code)
+	}
+
+	// 6. Cross-platform client download center (catalog, local APK stream, config overrides)
+	apkDir := filepath.Join(localApp.Store.Home(), "downloads")
+	if err := os.MkdirAll(apkDir, 0o700); err != nil {
+		t.Fatalf("mkdir downloads: %v", err)
+	}
+	fakeAPK := []byte("PK\x03\x04standalone-web-test-apk-bytes")
+	if err := os.WriteFile(filepath.Join(apkDir, "etdeck-android-arm64.apk"), fakeAPK, 0o600); err != nil {
+		t.Fatalf("write fake apk: %v", err)
+	}
+
+	code, res = doJSON(http.MethodGet, "/api/v1/downloads?sha256=1", nil)
+	if code != 200 || res["ok"] != true {
+		t.Fatalf("GET /api/v1/downloads failed: code=%d res=%v", code, res)
+	}
+	dlData := res["data"].(map[string]any)
+	dlItems := dlData["items"].([]any)
+	if len(dlItems) != 4 {
+		t.Fatalf("expected 4 download items, got %d", len(dlItems))
+	}
+	androidItem := dlItems[0].(map[string]any)
+	if androidItem["id"] != "android" || androidItem["localAvailable"] != true || androidItem["sha256"] == nil {
+		t.Fatalf("unexpected android download item: %v", androidItem)
+	}
+
+	// Direct browser <a download> with SameSite=Strict cookie succeeds; cross-site is rejected
+	dlRec := httptest.NewRecorder()
+	dlReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18510/api/v1/downloads/android", nil)
+	dlReq.AddCookie(csrfCookie)
+	webSrv.ServeHTTP(dlRec, dlReq)
+	if dlRec.Code != http.StatusOK || !bytes.Equal(dlRec.Body.Bytes(), fakeAPK) {
+		t.Fatalf("expected local APK stream with cookie, got code=%d bodyLen=%d", dlRec.Code, dlRec.Body.Len())
+	}
+	if ct := dlRec.Header().Get("Content-Type"); ct != "application/vnd.android.package-archive" {
+		t.Fatalf("unexpected APK content-type: %q", ct)
+	}
+
+	xsiteRec := httptest.NewRecorder()
+	xsiteReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18510/api/v1/downloads/android", nil)
+	xsiteReq.AddCookie(csrfCookie)
+	xsiteReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	webSrv.ServeHTTP(xsiteRec, xsiteReq)
+	if xsiteRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-site download, got %d", xsiteRec.Code)
+	}
+
+	// Config override validation & persistence
+	code, res = doJSON(http.MethodPut, "/api/v1/downloads/config", map[string]any{
+		"releaseRepo": "acme/etdeck-custom",
+		"releaseTag":  "v0.3.0",
+		"mirrorUrl":   "https://mirror.example.com/",
+		"downloads": map[string]string{
+			"android": "https://cdn.example.com/custom.apk",
+		},
+	})
+	if code != 200 || res["ok"] != true {
+		t.Fatalf("PUT /api/v1/downloads/config failed: code=%d res=%v", code, res)
+	}
+	updatedItems := res["data"].(map[string]any)["items"].([]any)
+	if updatedItems[0].(map[string]any)["downloadUrl"] != "https://cdn.example.com/custom.apk" {
+		t.Fatalf("expected custom android URL, got %v", updatedItems[0])
+	}
+	// Verify shared downloads-config.json is written in ETDECK_HOME (shared with DSH plugin)
+	if rawCfg, err := os.ReadFile(filepath.Join(localApp.Store.Home(), downloadConfigFile)); err != nil || !bytes.Contains(rawCfg, []byte("acme/etdeck-custom")) {
+		t.Fatalf("expected shared downloads-config.json to persist config: err=%v raw=%s", err, string(rawCfg))
+	}
+	code, _ = doJSON(http.MethodPut, "/api/v1/downloads/config", map[string]any{
+		"mirrorUrl": "http://not-https.example.com/",
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for http mirror, got %d", code)
 	}
 }

@@ -17,6 +17,7 @@ window.__ModuleLoader__.load({
       selectedId: '',
       topoMap: {},
       portNotes: {},
+      downloads: null,
       loading: false,
       error: '',
       toast: null,
@@ -75,12 +76,16 @@ window.__ModuleLoader__.load({
         shared.error = '';
         emit();
         try {
-          const [meta, portNotes] = await Promise.all([
+          const [meta, portNotes, downloads] = await Promise.all([
             apiFetch(`${BASE}/meta`),
             apiFetch(`${BASE}/port-notes`).catch(() => ({})),
+            apiFetch(`${BASE}/downloads`).catch(() => null),
           ]);
           shared.meta = meta;
           shared.portNotes = (portNotes && typeof portNotes === 'object') ? portNotes : {};
+          if (downloads && typeof downloads === 'object') {
+            shared.downloads = downloads;
+          }
           if (meta && meta.ready) {
             const srvRes = await apiFetch(`${API}/servers`);
             shared.items = srvRes.items || [];
@@ -2776,6 +2781,251 @@ window.__ModuleLoader__.load({
       );
     }
 
+    function formatBytesSize(bytes) {
+      const n = Number(bytes || 0);
+      if (!n || n <= 0) return '';
+      if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+      if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
+      return `${n} B`;
+    }
+
+    function buildAndroidConnectUri(server) {
+      if (!server || !server.host) return '';
+      const params = new URLSearchParams();
+      params.set('host', String(server.host));
+      if (server.hubPort) params.set('port', String(server.hubPort));
+      if (server.hubCertFingerprint) params.set('fp', String(server.hubCertFingerprint));
+      if (server.name) params.set('name', String(server.name));
+      return `etdeck://connect?${params.toString()}`;
+    }
+
+    async function copyToClipboard(val, label) {
+      const clean = String(val || '').trim();
+      if (!clean) return;
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(clean);
+        } else {
+          const ta = document.createElement('textarea');
+          ta.value = clean;
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          document.body.removeChild(ta);
+        }
+        showToast(label ? `已复制 ${label}` : `已复制 ${clean}`);
+      } catch {
+        showToast(`请手动复制: ${clean}`, 'err');
+      }
+    }
+
+    // ---------- Tab 5: Client Downloads (Android APK + Desktop Bundles) ----------
+    function DownloadsTab({ downloads, activeItem }) {
+      const [busy, setBusy] = useState(false);
+      const [shaLoading, setShaLoading] = useState(false);
+      const [repoInput, setRepoInput] = useState(downloads?.repo || 'wuguoqiang0820/wgq-easytier');
+      const [tagInput, setTagInput] = useState(downloads?.tag || 'latest');
+      const [mirrorInput, setMirrorInput] = useState(downloads?.mirrorUrl || '');
+      const [dlAndroid, setDlAndroid] = useState(downloads?.config?.downloads?.android || '');
+      const [dlLinux, setDlLinux] = useState(downloads?.config?.downloads?.linux || '');
+      const [dlWindows, setDlWindows] = useState(downloads?.config?.downloads?.windows || '');
+      const [dlMacos, setDlMacos] = useState(downloads?.config?.downloads?.macos || '');
+
+      const syncFromCatalog = useCallback((cat) => {
+        if (!cat) return;
+        setRepoInput(cat.repo || 'wuguoqiang0820/wgq-easytier');
+        setTagInput(cat.tag || 'latest');
+        setMirrorInput(cat.mirrorUrl || '');
+        setDlAndroid(cat.config?.downloads?.android || '');
+        setDlLinux(cat.config?.downloads?.linux || '');
+        setDlWindows(cat.config?.downloads?.windows || '');
+        setDlMacos(cat.config?.downloads?.macos || '');
+      }, []);
+
+      const refreshDownloads = useCallback(async (includeSha = false) => {
+        if (includeSha) setShaLoading(true);
+        try {
+          const cat = await apiFetch(`${BASE}/downloads${includeSha ? '?sha256=1' : ''}`);
+          shared.downloads = cat;
+          syncFromCatalog(cat);
+          emit();
+          if (includeSha) showToast('已完成本机安装包 SHA-256 校验计算');
+        } catch (err) {
+          showToast(`获取下载目录失败: ${err.message}`, 'err');
+        } finally {
+          if (includeSha) setShaLoading(false);
+        }
+      }, [syncFromCatalog]);
+
+      const customDlKey = JSON.stringify(downloads?.config?.downloads || {});
+      useEffect(() => {
+        if (!downloads) {
+          refreshDownloads(false);
+        } else {
+          syncFromCatalog(downloads);
+        }
+      }, [downloads?.repo, downloads?.tag, downloads?.mirrorUrl, customDlKey]);
+
+      const saveConfig = async (e) => {
+        e.preventDefault();
+        setBusy(true);
+        try {
+          const cat = await apiFetch(`${BASE}/downloads/config`, {
+            method: 'PUT',
+            body: {
+              releaseRepo: repoInput.trim(),
+              releaseTag: tagInput.trim() || 'latest',
+              mirrorUrl: mirrorInput.trim(),
+              downloads: {
+                android: dlAndroid.trim(),
+                linux: dlLinux.trim(),
+                windows: dlWindows.trim(),
+                macos: dlMacos.trim(),
+              },
+            },
+          });
+          shared.downloads = cat;
+          syncFromCatalog(cat);
+          emit();
+          showToast('下载源与镜像地址配置已保存');
+        } catch (err) {
+          showToast(err.message, 'err');
+        } finally {
+          setBusy(false);
+        }
+      };
+
+      const items = downloads?.items || [];
+      const activeServer = activeItem?.server || null;
+      const androidUri = buildAndroidConnectUri(activeServer);
+
+      return h('div', { className: 'et-stack' },
+        androidUri ? h('div', { className: 'et-card et-stack' },
+          h('div', { className: 'et-toolbar' },
+            h('div', null,
+              h('div', { className: 'et-row' },
+                h('span', { className: 'et-strong' }, `Android 手机快捷接入配置码 · ${activeServer.name || activeServer.host}`),
+                h('span', { className: 'et-badge et-badge-ok' }, '不含密码与内网密钥'),
+              ),
+              h('div', { className: 'et-xs et-muted' }, '仅包含远程服务器地址、Hub 端口与自签 TLS 指纹 (TOFU)；复制到 ETDeck Android 端「导入配置码」即可免手输，登录后由 Hub 自动签发固定虚拟 IP。'),
+            ),
+            h('button', {
+              type: 'button',
+              className: 'et-btn et-btn-primary et-btn-xs',
+              onClick: () => copyToClipboard(androidUri, 'Android 接入配置码'),
+            }, '复制配置码'),
+          ),
+          h('div', { className: 'et-dl-url' }, androidUri),
+        ) : null,
+
+        h('div', { className: 'et-grid-2' },
+          items.length === 0
+            ? h('div', { className: 'et-card et-center et-muted' }, '正在加载跨平台客户端下载列表…')
+            : items.map((item) => h('div', {
+                key: item.id,
+                className: `et-dl-card${item.id === 'android' ? ' is-featured' : ''}`,
+              },
+                h('div', { className: 'et-toolbar' },
+                  h('span', { className: 'et-strong' }, item.name),
+                  h('span', { className: 'et-badge et-badge-info' }, `v${item.version}`),
+                ),
+                h('div', { className: 'et-row' },
+                  h('span', { className: 'et-badge et-badge-subtle et-mono' }, item.arch),
+                  item.localAvailable
+                    ? h('span', { className: 'et-badge et-badge-ok' }, `本机已有包 ${formatBytesSize(item.localSize)}`)
+                    : h('span', { className: 'et-badge et-badge-warn' }, '云端 Release'),
+                ),
+                h('div', { className: 'et-xs et-muted' }, item.installHint),
+                h('div', { className: 'et-dl-url' }, item.downloadUrl),
+                item.sha256 ? h('div', { className: 'et-dl-sha' }, `SHA-256: ${item.sha256}`) : null,
+                h('div', { className: 'et-actions' },
+                  h('a', {
+                    href: item.downloadUrl,
+                    target: '_blank',
+                    rel: 'noopener noreferrer',
+                    className: `et-btn ${item.localAvailable ? '' : 'et-btn-primary '}et-btn-xs`,
+                  }, '下载安装包'),
+                  item.localAvailable ? h('a', {
+                    href: item.localUrl,
+                    download: item.filename,
+                    className: 'et-btn et-btn-primary et-btn-xs',
+                  }, '本机直下') : null,
+                  h('button', {
+                    type: 'button',
+                    className: 'et-btn et-btn-xs',
+                    onClick: () => copyToClipboard(item.downloadUrl, `${item.name} 下载链接`),
+                  }, '复制链接'),
+                  item.localAvailable && item.sha256 ? h('button', {
+                    type: 'button',
+                    className: 'et-btn et-btn-xs',
+                    onClick: () => copyToClipboard(item.sha256, `${item.filename} SHA-256`),
+                  }, '复制校验和') : null,
+                ),
+              )),
+        ),
+
+        h('div', { className: 'et-card et-stack' },
+          h('div', { className: 'et-toolbar' },
+            h('div', null,
+              h('div', { className: 'et-strong' }, '下载源与镜像地址配置'),
+              h('div', { className: 'et-xs et-muted' }, '默认指向 GitHub Releases 公开直链；手机若在同一局域网且已登录 DSH 浏览器，可直接点击「本机直下」安装刚构建的 APK，也可在此覆写内网/CDN 镜像直链。'),
+            ),
+            h('div', { className: 'et-actions' },
+              h('button', {
+                type: 'button',
+                className: 'et-btn et-btn-xs',
+                disabled: shaLoading,
+                onClick: () => refreshDownloads(true),
+              }, shaLoading ? '计算中…' : '计算本机 SHA-256'),
+              downloads?.releasesPage ? h('a', {
+                href: downloads.releasesPage,
+                target: '_blank',
+                rel: 'noopener noreferrer',
+                className: 'et-btn et-btn-xs',
+              }, '查看 GitHub Releases') : null,
+            ),
+          ),
+          h('form', { className: 'et-stack', onSubmit: saveConfig },
+            h('div', { className: 'et-grid-2' },
+              h('div', { className: 'et-field' },
+                h('label', { className: 'et-label' }, 'GitHub 仓库 (owner/repo)'),
+                h('input', { className: 'et-input et-mono', value: repoInput, onChange: (e) => setRepoInput(e.target.value), placeholder: 'wuguoqiang0820/wgq-easytier' }),
+              ),
+              h('div', { className: 'et-field' },
+                h('label', { className: 'et-label' }, 'Release Tag（默认 latest）'),
+                h('input', { className: 'et-input et-mono', value: tagInput, onChange: (e) => setTagInput(e.target.value), placeholder: 'latest 或 v0.1.0' }),
+              ),
+              h('div', { className: 'et-field' },
+                h('label', { className: 'et-label' }, 'GitHub HTTPS 加速镜像前缀（可选）'),
+                h('input', { className: 'et-input et-mono', value: mirrorInput, onChange: (e) => setMirrorInput(e.target.value), placeholder: 'https://gh-proxy.com/' }),
+              ),
+              h('div', { className: 'et-field' },
+                h('label', { className: 'et-label' }, 'Android APK 自定义直链（留空走 Release）'),
+                h('input', { className: 'et-input et-mono', value: dlAndroid, onChange: (e) => setDlAndroid(e.target.value), placeholder: 'https://.../etdeck-android-arm64.apk' }),
+              ),
+              h('div', { className: 'et-field' },
+                h('label', { className: 'et-label' }, 'Linux 离线包自定义直链（留空走 Release）'),
+                h('input', { className: 'et-input et-mono', value: dlLinux, onChange: (e) => setDlLinux(e.target.value), placeholder: 'https://.../etdeck-bundle-linux-amd64.tar.gz' }),
+              ),
+              h('div', { className: 'et-field' },
+                h('label', { className: 'et-label' }, 'Windows 离线包自定义直链（留空走 Release）'),
+                h('input', { className: 'et-input et-mono', value: dlWindows, onChange: (e) => setDlWindows(e.target.value), placeholder: 'https://.../etdeck-bundle-windows-amd64.zip' }),
+              ),
+              h('div', { className: 'et-field' },
+                h('label', { className: 'et-label' }, 'macOS 离线包自定义直链（留空走 Release）'),
+                h('input', { className: 'et-input et-mono', value: dlMacos, onChange: (e) => setDlMacos(e.target.value), placeholder: 'https://.../etdeck-bundle-darwin-arm64.tar.gz' }),
+              ),
+            ),
+            h('div', { className: 'et-actions' },
+              h('button', { type: 'submit', className: 'et-btn et-btn-primary', disabled: busy }, busy ? '保存中…' : '保存下载源设置'),
+            ),
+          ),
+        ),
+      );
+    }
+
     // ---------- Main DSH Plugin Bundle Console ----------
     function EtdeckBundleConsole() {
       ensureCSS();
@@ -2872,27 +3122,41 @@ window.__ModuleLoader__.load({
           ),
         ),
 
-        !ready ? h('div', { className: 'et-card' },
-          h('div', { className: 'et-alert et-alert-warn' }, meta?.lastError || '本机独立 etdeck 后台服务尚未启动。该服务与 DSH 生命周期完全解耦，DSH 重启不会断开您的 EasyTier 内网。'),
-          meta && !meta.binaryExists ? h('div', { className: 'et-stack', style: { marginBottom: '10px' } },
-            h('div', { className: 'et-xs et-muted' }, `新机器首次使用将自动从 GitHub Release (${meta.releaseRepo || 'wuguoqiang0820/wgq-easytier'}) 下载 ${meta.expectedBundleAsset || meta.expectedAsset || 'etdeck'} 到 ${meta.managedBinaryPath || '~/.etdeck/bin/etdeck'}；若网络不可达且本机装有 Go，将自动回退本地源码编译。`),
-            h('input', {
-              className: 'et-input',
-              placeholder: '可选 GitHub 加速镜像（留空直连，如 https://gh-proxy.com/）',
-              value: mirrorInput,
-              onChange: (e) => setMirrorInput(e.target.value),
-            }),
-          ) : null,
-          h('div', { className: 'et-actions' },
-            meta && !meta.binaryExists ? [
-              h('button', { key: 'boot-start', type: 'button', className: 'et-btn et-btn-primary', disabled: svcBusy, onClick: () => bootstrapLocalService({ mode: 'auto', installSystemd: false }) }, svcBusy ? '正在安装并启动...' : '一键安装内核并后台启动'),
-              meta?.systemd?.supported ? h('button', { key: 'boot-sd', type: 'button', className: 'et-btn', disabled: svcBusy, onClick: () => bootstrapLocalService({ mode: 'auto', installSystemd: true }) }, '一键安装并设为 systemd 常驻') : null,
-              meta?.canLocalBuild ? h('button', { key: 'boot-go', type: 'button', className: 'et-btn', disabled: svcBusy, onClick: () => bootstrapLocalService({ mode: 'build', installSystemd: false }) }, '本地 Go 编译启动') : null,
-            ] : [
-              h('button', { key: 'svc-start', type: 'button', className: 'et-btn et-btn-primary', disabled: svcBusy, onClick: () => startLocalService(false) }, svcBusy ? '启动中...' : '后台启动独立服务'),
-              meta?.systemd?.supported ? h('button', { key: 'svc-sd', type: 'button', className: 'et-btn', disabled: svcBusy, onClick: () => startLocalService(true) }, '安装为 systemd 常驻服务') : null,
-            ],
-            h('button', { type: 'button', className: 'et-btn et-btn-ghost', onClick: refreshAll }, '重新检测'),
+        !ready ? h('div', { className: 'et-stack' },
+          h('div', { className: 'et-topbar' },
+            h('div', { className: 'et-seg-tabs', role: 'tablist' },
+              h('button', { type: 'button', className: `et-seg-tab${tab !== 'downloads' ? ' is-active' : ''}`, onClick: () => setTab('mesh') }, '本机内核服务'),
+              h('button', { type: 'button', className: `et-seg-tab${tab === 'downloads' ? ' is-active' : ''}`, onClick: () => setTab('downloads') },
+                '客户端下载',
+                h('span', { className: 'et-pill' }, 'APK'),
+              ),
+            ),
+          ),
+          tab === 'downloads' ? h(DownloadsTab, {
+            downloads: store.downloads,
+            activeItem,
+          }) : h('div', { className: 'et-card' },
+            h('div', { className: 'et-alert et-alert-warn' }, meta?.lastError || '本机独立 etdeck 后台服务尚未启动。该服务与 DSH 生命周期完全解耦，DSH 重启不会断开您的 EasyTier 内网。'),
+            meta && !meta.binaryExists ? h('div', { className: 'et-stack', style: { marginBottom: '10px' } },
+              h('div', { className: 'et-xs et-muted' }, `新机器首次使用将自动从 GitHub Release (${meta.releaseRepo || 'wuguoqiang0820/wgq-easytier'}) 下载 ${meta.expectedBundleAsset || meta.expectedAsset || 'etdeck'} 到 ${meta.managedBinaryPath || '~/.etdeck/bin/etdeck'}；若网络不可达且本机装有 Go，将自动回退本地源码编译。`),
+              h('input', {
+                className: 'et-input',
+                placeholder: '可选 GitHub 加速镜像（留空直连，如 https://gh-proxy.com/）',
+                value: mirrorInput,
+                onChange: (e) => setMirrorInput(e.target.value),
+              }),
+            ) : null,
+            h('div', { className: 'et-actions' },
+              meta && !meta.binaryExists ? [
+                h('button', { key: 'boot-start', type: 'button', className: 'et-btn et-btn-primary', disabled: svcBusy, onClick: () => bootstrapLocalService({ mode: 'auto', installSystemd: false }) }, svcBusy ? '正在安装并启动...' : '一键安装内核并后台启动'),
+                meta?.systemd?.supported ? h('button', { key: 'boot-sd', type: 'button', className: 'et-btn', disabled: svcBusy, onClick: () => bootstrapLocalService({ mode: 'auto', installSystemd: true }) }, '一键安装并设为 systemd 常驻') : null,
+                meta?.canLocalBuild ? h('button', { key: 'boot-go', type: 'button', className: 'et-btn', disabled: svcBusy, onClick: () => bootstrapLocalService({ mode: 'build', installSystemd: false }) }, '本地 Go 编译启动') : null,
+              ] : [
+                h('button', { key: 'svc-start', type: 'button', className: 'et-btn et-btn-primary', disabled: svcBusy, onClick: () => startLocalService(false) }, svcBusy ? '启动中...' : '后台启动独立服务'),
+                meta?.systemd?.supported ? h('button', { key: 'svc-sd', type: 'button', className: 'et-btn', disabled: svcBusy, onClick: () => startLocalService(true) }, '安装为 systemd 常驻服务') : null,
+              ],
+              h('button', { type: 'button', className: 'et-btn et-btn-ghost', onClick: refreshAll }, '重新检测'),
+            ),
           ),
         ) : h('div', { className: 'et-stack' },
           // Segmented Pill Navigation Bar
@@ -2905,6 +3169,10 @@ window.__ModuleLoader__.load({
               h('button', { type: 'button', className: `et-seg-tab${tab === 'deploy' ? ' is-active' : ''}`, onClick: () => setTab('deploy') }, 'SSH 远程部署'),
               h('button', { type: 'button', className: `et-seg-tab${tab === 'regadmin' ? ' is-active' : ''}`, onClick: () => setTab('regadmin') }, 'SSH 注册管理员'),
               h('button', { type: 'button', className: `et-seg-tab${tab === 'admin' ? ' is-active' : ''}`, onClick: () => setTab('admin') }, '服务器与成员管理'),
+              h('button', { type: 'button', className: `et-seg-tab${tab === 'downloads' ? ' is-active' : ''}`, onClick: () => setTab('downloads') },
+                '客户端下载',
+                h('span', { className: 'et-pill' }, 'APK'),
+              ),
             ),
             h('button', { type: 'button', className: 'et-btn et-btn-primary', onClick: () => setLoginOpen(true) }, '+ 独立账号登录'),
           ),
@@ -2930,6 +3198,10 @@ window.__ModuleLoader__.load({
             items: store.items,
             selectedId: store.selectedId,
             onJumpRegAdmin: () => setTab('regadmin'),
+          }) : null,
+          tab === 'downloads' ? h(DownloadsTab, {
+            downloads: store.downloads,
+            activeItem,
           }) : null,
         ),
 
@@ -3194,6 +3466,10 @@ window.__ModuleLoader__.load({
 .et-subtab.is-active { color: var(--et-brand); border-bottom-color: var(--et-brand); font-weight: 600; }
 
 .et-card { border: 1px solid var(--et-card-border); border-radius: var(--et-radius-lg); padding: 15px 16px; background: var(--et-card-bg); }
+.et-dl-card { border: 1px solid var(--et-card-border); border-radius: var(--et-radius-lg); padding: 15px 16px; background: var(--et-card-bg); display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.et-dl-card.is-featured { border-color: var(--et-brand); }
+.et-dl-url { font-family: var(--et-mono); font-size: 11px; color: var(--et-text-2); background: var(--et-bg); border: 1px solid var(--et-border-1); border-radius: var(--et-radius-xs); padding: 7px 9px; word-break: break-all; }
+.et-dl-sha { font-family: var(--et-mono); font-size: 11px; color: var(--et-text-2); word-break: break-all; }
 .et-subcard { border: 1px solid var(--et-border-1); border-radius: var(--et-radius-md); padding: 12px 14px; background: var(--et-bg); }
 .et-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
 .et-card-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr)); gap: 10px; }

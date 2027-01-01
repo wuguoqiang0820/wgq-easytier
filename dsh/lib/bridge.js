@@ -29,6 +29,12 @@ import {
   mapGoArch,
   mapGoOS,
 } from './bootstrap.js';
+import {
+  getDownloadCatalog,
+  PLATFORM_SPECS,
+  resolveLocalArtifact,
+  writeDownloadConfig,
+} from './downloads.js';
 
 const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 export const API_PREFIX = '/api/etdeck';
@@ -1151,6 +1157,71 @@ export class EtdeckBridge {
         } catch (err) {
           this._sendJson(res, 400, { ok: false, error: err?.message || '无效的端口备注请求' });
         }
+        return;
+      }
+      if (subPath === '/downloads' && req.method === 'GET') {
+        const sp = new URLSearchParams(search.startsWith('?') ? search.slice(1) : search);
+        const catalog = await getDownloadCatalog({
+          pluginRoot: this.pluginRoot,
+          dataDir: this.dataDir,
+          defaultRepo: this.releaseRepo,
+          localUrlPrefix: `${API_PREFIX}/downloads`,
+          includeSha256: sp.get('sha256') === '1',
+        });
+        this._sendJson(res, 200, { ok: true, data: catalog });
+        return;
+      }
+      if (subPath === '/downloads/config' && (req.method === 'PUT' || req.method === 'POST' || req.method === 'PATCH')) {
+        try {
+          const body = await this._readJsonBody(req, 64 * 1024);
+          writeDownloadConfig(this.dataDir, body, this.releaseRepo);
+          const catalog = await getDownloadCatalog({
+            pluginRoot: this.pluginRoot,
+            dataDir: this.dataDir,
+            defaultRepo: this.releaseRepo,
+            localUrlPrefix: `${API_PREFIX}/downloads`,
+            includeSha256: false,
+          });
+          this._sendJson(res, 200, { ok: true, data: catalog });
+        } catch (err) {
+          this._sendJson(res, 400, { ok: false, error: err?.message || '无效的下载源配置' });
+        }
+        return;
+      }
+      const dlMatch = subPath.match(/^\/downloads\/([a-z0-9]+)$/);
+      if (dlMatch && req.method === 'GET') {
+        const platformId = dlMatch[1];
+        if (!Object.prototype.hasOwnProperty.call(PLATFORM_SPECS, platformId)) {
+          this._sendJson(res, 404, { ok: false, error: `未知的客户端平台: ${platformId}` });
+          return;
+        }
+        const local = resolveLocalArtifact(platformId, {
+          pluginRoot: this.pluginRoot,
+          dataDir: this.dataDir,
+        });
+        if (!local) {
+          this._sendJson(res, 404, {
+            ok: false,
+            error: `本机未找到 ${platformId} 安装包，请先执行构建脚本或使用 GitHub Releases 下载`,
+          });
+          return;
+        }
+        res.writeHead(200, {
+          'Content-Type': local.mimeType,
+          'Content-Length': String(local.size),
+          'Content-Disposition': `attachment; filename="${local.filename}"`,
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        });
+        const stream = fs.createReadStream(local.path);
+        stream.on('error', () => {
+          if (!res.headersSent) this._sendJson(res, 500, { ok: false, error: '读取本地安装包失败' });
+          else res.destroy();
+        });
+        res.on('close', () => {
+          if (!res.writableEnded) stream.destroy();
+        });
+        stream.pipe(res);
         return;
       }
       if (subPath === '/service/bootstrap' && req.method === 'POST') {

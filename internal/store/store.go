@@ -109,8 +109,12 @@ func (r ServerRecord) Public() PublicServer {
 }
 
 type Settings struct {
-	EasyTierVersion string `json:"easyTierVersion"`
-	MirrorURL       string `json:"mirrorUrl,omitempty"`
+	EasyTierVersion string            `json:"easyTierVersion"`
+	MirrorURL       string            `json:"mirrorUrl,omitempty"`
+	ReleaseRepo     string            `json:"releaseRepo,omitempty"`
+	ReleaseTag      string            `json:"releaseTag,omitempty"`
+	DownloadMirror  string            `json:"downloadMirror,omitempty"`
+	CustomDownloads map[string]string `json:"customDownloads,omitempty"`
 }
 
 type fileState struct {

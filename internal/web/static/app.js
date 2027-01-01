@@ -3,6 +3,7 @@ import { initThemeToggle } from './vendor/theme.js';
 const state = {
   items: [],
   selectedId: '',
+  downloads: null,
   liveFlow: true,
   topoReqId: 0,
   topoController: null,
@@ -188,6 +189,7 @@ function switchTab(name) {
   $$('.wb-seg-tab').forEach((b) => b.classList.toggle('is-active', b.dataset.tab === name));
   $$('.et-pane').forEach((p) => p.classList.toggle('is-active', p.id === `pane-${name}`));
   if (name === 'admin') loadAdminView();
+  if (name === 'downloads') loadDownloads(false);
   if (name === 'mesh') scheduleLivePoll(100);
 }
 $$('.wb-seg-tab').forEach((b) => b.addEventListener('click', () => switchTab(b.dataset.tab)));
@@ -339,6 +341,7 @@ function renderServerCards() {
       renderOverview();
       renderServerCards();
       renderActivePanel();
+      renderDownloadsView();
       refreshTopology();
       if ($('#pane-admin')?.classList.contains('is-active')) loadAdminView();
     });
@@ -1519,7 +1522,158 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 
+function formatDownloadSize(bytes) {
+  const n = Number(bytes || 0);
+  if (!n || n <= 0) return '';
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${n} B`;
+}
+
+function buildAndroidConnectUri(server) {
+  if (!server || !server.host) return '';
+  const params = new URLSearchParams();
+  params.set('host', String(server.host));
+  if (server.hubPort) params.set('port', String(server.hubPort));
+  if (server.hubCertFingerprint) params.set('fp', String(server.hubCertFingerprint));
+  if (server.name) params.set('name', String(server.name));
+  return `etdeck://connect?${params.toString()}`;
+}
+
+function renderDownloadsView() {
+  const cat = state.downloads;
+  const pairingBox = $('#dl-android-pairing');
+  const uriEl = $('#dl-android-uri');
+  const activeSrv = currentItem()?.server || null;
+  const uri = buildAndroidConnectUri(activeSrv);
+  if (pairingBox && uriEl) {
+    if (uri) {
+      uriEl.textContent = uri;
+      pairingBox.classList.remove('wb-hidden');
+    } else {
+      pairingBox.classList.add('wb-hidden');
+    }
+  }
+
+  const grid = $('#dl-cards-grid');
+  if (!grid || !cat) return;
+  const items = Array.isArray(cat.items) ? cat.items : [];
+  const relLink = $('#link-dl-releases');
+  if (relLink && cat.releasesPage) relLink.href = cat.releasesPage;
+
+  const form = $('#dl-config-form');
+  if (form && !form.dataset.dirty) {
+    form.releaseRepo.value = cat.repo || '';
+    form.releaseTag.value = cat.tag || 'latest';
+    form.mirrorUrl.value = cat.mirrorUrl || '';
+    form.dlAndroid.value = cat.config?.downloads?.android || '';
+    form.dlLinux.value = cat.config?.downloads?.linux || '';
+    form.dlWindows.value = cat.config?.downloads?.windows || '';
+    form.dlMacos.value = cat.config?.downloads?.macos || '';
+  }
+
+  grid.innerHTML = items.map((item) => {
+    const featured = item.id === 'android' ? ' is-featured' : '';
+    const statusBadge = item.localAvailable
+      ? `<span class="wb-badge wb-badge-ok">本机已有包 ${esc(formatDownloadSize(item.localSize))}</span>`
+      : '<span class="wb-badge wb-badge-warn">云端 Release</span>';
+    const shaHtml = item.sha256
+      ? `<div class="et-dl-sha">SHA-256: ${esc(item.sha256)}</div>`
+      : '';
+    const localBtn = item.localAvailable
+      ? `<a class="wb-btn wb-btn-primary wb-btn-xs" href="${esc(item.localUrl)}" download="${esc(item.filename)}">本机直下</a>`
+      : '';
+    const copyShaBtn = item.localAvailable && item.sha256
+      ? `<button type="button" class="wb-btn wb-btn-xs" data-dl-copy="${esc(item.sha256)}">复制校验和</button>`
+      : '';
+    const primaryCls = item.localAvailable ? '' : 'wb-btn-primary ';
+    return `
+      <div class="et-dl-card${featured}">
+        <div class="wb-toolbar">
+          <span class="wb-strong">${esc(item.name)}</span>
+          <span class="wb-badge wb-badge-info">v${esc(item.version)}</span>
+        </div>
+        <div class="wb-row">
+          <span class="wb-badge wb-badge-subtle wb-mono">${esc(item.arch)}</span>
+          ${statusBadge}
+        </div>
+        <div class="wb-xs wb-muted">${esc(item.installHint)}</div>
+        <div class="et-dl-url">${esc(item.downloadUrl)}</div>
+        ${shaHtml}
+        <div class="wb-actions">
+          <a class="wb-btn ${primaryCls}wb-btn-xs" href="${esc(item.downloadUrl)}" target="_blank" rel="noopener noreferrer">下载安装包</a>
+          ${localBtn}
+          <button type="button" class="wb-btn wb-btn-xs" data-dl-copy="${esc(item.downloadUrl)}">复制链接</button>
+          ${copyShaBtn}
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+async function loadDownloads(includeSha = false) {
+  try {
+    const cat = await api(`/api/v1/downloads${includeSha ? '?sha256=1' : ''}`);
+    state.downloads = cat;
+    const form = $('#dl-config-form');
+    if (form) delete form.dataset.dirty;
+    renderDownloadsView();
+    if (includeSha) toast('已完成本机安装包 SHA-256 校验计算');
+  } catch (err) {
+    toast(`加载下载目录失败: ${err.message}`, true);
+  }
+}
+
+$('#dl-cards-grid')?.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-dl-copy]');
+  if (!btn) return;
+  copyToClipboard(btn.dataset.dlCopy);
+});
+
+$('#btn-copy-android-uri')?.addEventListener('click', () => {
+  const uri = $('#dl-android-uri')?.textContent || '';
+  copyToClipboard(uri);
+});
+
+$('#btn-dl-calc-sha')?.addEventListener('click', (e) => {
+  withBtnBusy(e.currentTarget, () => loadDownloads(true));
+});
+
+$('#dl-config-form')?.addEventListener('input', (e) => {
+  e.currentTarget.dataset.dirty = '1';
+});
+
+$('#dl-config-form')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const f = e.target;
+  const submitBtn = f.querySelector('[type="submit"]');
+  await withBtnBusy(submitBtn, async () => {
+    try {
+      const cat = await api('/api/v1/downloads/config', {
+        method: 'PUT',
+        body: JSON.stringify({
+          releaseRepo: f.releaseRepo.value.trim(),
+          releaseTag: f.releaseTag.value.trim() || 'latest',
+          mirrorUrl: f.mirrorUrl.value.trim(),
+          downloads: {
+            android: f.dlAndroid.value.trim(),
+            linux: f.dlLinux.value.trim(),
+            windows: f.dlWindows.value.trim(),
+            macos: f.dlMacos.value.trim(),
+          },
+        }),
+      });
+      state.downloads = cat;
+      delete f.dataset.dirty;
+      renderDownloadsView();
+      toast('下载源与镜像地址配置已保存');
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+});
+
 refreshServers()
-  .then(() => refreshTopology())
+  .then(() => Promise.all([refreshTopology(), loadDownloads(false)]))
   .catch((err) => toast(err.message || String(err), true))
   .finally(() => scheduleLivePoll(3000));

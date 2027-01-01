@@ -83,6 +83,9 @@
           <button type="button" class="wb-seg-tab" data-tab="deploy">SSH 远程部署</button>
           <button type="button" class="wb-seg-tab" data-tab="regadmin">SSH 注册管理员</button>
           <button type="button" class="wb-seg-tab" data-tab="admin">服务器与成员管理</button>
+          <button type="button" class="wb-seg-tab" data-tab="downloads">
+            客户端下载 <span class="wb-pill" id="tab-pill-downloads">APK</span>
+          </button>
         </div>
         <button type="button" class="wb-btn wb-btn-xs" id="btn-refresh-all">刷新状态</button>
       </div>
@@ -494,6 +497,75 @@
               </div>
             </div>
           </div>
+        </div>
+      </section>
+
+      <!-- TAB 5: Client Downloads (Android APK + Desktop Bundles) -->
+      <section class="et-pane wb-stack" id="pane-downloads">
+        <div id="dl-android-pairing" class="wb-card wb-stack wb-hidden">
+          <div class="wb-toolbar">
+            <div>
+              <div class="wb-row">
+                <span class="wb-strong">Android 手机快捷接入配置码</span>
+                <span class="wb-badge wb-badge-ok">不含密码与内网密钥</span>
+              </div>
+              <div class="wb-xs wb-muted">仅携带当前选中服务器的地址、Hub 端口与自签 TLS 指纹 (TOFU)；在 ETDeck Android 端粘贴即可免手输，登录后由 Hub 自动分配固定虚拟 IP。</div>
+            </div>
+            <button type="button" class="wb-btn wb-btn-xs wb-btn-primary" id="btn-copy-android-uri">复制配置码</button>
+          </div>
+          <div class="et-dl-url" id="dl-android-uri"></div>
+        </div>
+
+        <div id="dl-cards-grid" class="wb-grid-2">
+          <div class="wb-card wb-center wb-muted">正在加载客户端下载目录…</div>
+        </div>
+
+        <div class="wb-card wb-stack">
+          <div class="wb-toolbar">
+            <div>
+              <div class="wb-strong">下载源与镜像地址配置</div>
+              <div class="wb-xs wb-muted">默认指向 GitHub Releases 公开直链；可配置 HTTPS 加速镜像前缀，或为 Android / Linux / Windows / macOS 单独覆写直链。</div>
+            </div>
+            <div class="wb-actions">
+              <button type="button" class="wb-btn wb-btn-xs" id="btn-dl-calc-sha">计算本机 SHA-256</button>
+              <a class="wb-btn wb-btn-xs" id="link-dl-releases" href="https://github.com/wuguoqiang0820/wgq-easytier/releases" target="_blank" rel="noopener noreferrer">查看 GitHub Releases</a>
+            </div>
+          </div>
+          <form id="dl-config-form" class="wb-stack">
+            <div class="wb-grid-2">
+              <div class="wb-field">
+                <label class="wb-label">GitHub 仓库 (owner/repo)</label>
+                <input class="wb-input wb-mono" name="releaseRepo" placeholder="wuguoqiang0820/wgq-easytier" />
+              </div>
+              <div class="wb-field">
+                <label class="wb-label">Release Tag（默认 latest）</label>
+                <input class="wb-input wb-mono" name="releaseTag" placeholder="latest 或 v0.1.0" />
+              </div>
+              <div class="wb-field">
+                <label class="wb-label">GitHub HTTPS 加速镜像前缀（可选）</label>
+                <input class="wb-input wb-mono" name="mirrorUrl" placeholder="https://gh-proxy.com/" />
+              </div>
+              <div class="wb-field">
+                <label class="wb-label">Android APK 自定义直链（留空走 Release）</label>
+                <input class="wb-input wb-mono" name="dlAndroid" placeholder="https://.../etdeck-android-arm64.apk" />
+              </div>
+              <div class="wb-field">
+                <label class="wb-label">Linux 离线包自定义直链（留空走 Release）</label>
+                <input class="wb-input wb-mono" name="dlLinux" placeholder="https://.../etdeck-bundle-linux-amd64.tar.gz" />
+              </div>
+              <div class="wb-field">
+                <label class="wb-label">Windows 离线包自定义直链（留空走 Release）</label>
+                <input class="wb-input wb-mono" name="dlWindows" placeholder="https://.../etdeck-bundle-windows-amd64.zip" />
+              </div>
+              <div class="wb-field">
+                <label class="wb-label">macOS 离线包自定义直链（留空走 Release）</label>
+                <input class="wb-input wb-mono" name="dlMacos" placeholder="https://.../etdeck-bundle-darwin-arm64.tar.gz" />
+              </div>
+            </div>
+            <div class="wb-actions">
+              <button type="submit" class="wb-btn wb-btn-primary">保存下载源设置</button>
+            </div>
+          </form>
         </div>
       </section>
     </main>

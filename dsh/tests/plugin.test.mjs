@@ -640,3 +640,115 @@ test('EtdeckBridge persists custom port usage notes via /port-notes and rejects 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+function invokeRawHandler(handler, { method = 'GET', url, headers = {} }) {
+  return new Promise((resolve) => {
+    const server = http.createServer((req, res) => handler(req, res));
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address();
+      const req = http.request({ hostname: '127.0.0.1', port, path: url, method, headers }, (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          server.close(() => resolve({
+            status: res.statusCode,
+            headers: res.headers,
+            body: Buffer.concat(chunks),
+          }));
+        });
+      });
+      req.end();
+    });
+  });
+}
+
+test('EtdeckBridge serves cross-platform /downloads catalog, local APK streaming, SHA-256, and config overrides', async () => {
+  const tmpPlugin = fs.mkdtempSync(path.join(os.tmpdir(), 'etdeck-dl-plug-'));
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'etdeck-dl-data-'));
+  const distDir = path.join(tmpPlugin, 'dist');
+  fs.mkdirSync(distDir, { recursive: true });
+  const fakeApk = Buffer.from('PK\x03\x04fake-etdeck-android-arm64-apk-payload');
+  const expectedSha = crypto.createHash('sha256').update(fakeApk).digest('hex');
+  fs.writeFileSync(path.join(distDir, 'etdeck-android-arm64.apk'), fakeApk);
+
+  // Also plant a symlink for linux to verify symlinks are rejected
+  const secretFile = path.join(tmpData, 'secret.txt');
+  fs.writeFileSync(secretFile, 'do-not-leak');
+  fs.symlinkSync(secretFile, path.join(distDir, 'etdeck-bundle-linux-amd64.tar.gz'));
+
+  const bridge = new EtdeckBridge(null, {
+    pluginRoot: tmpPlugin,
+    dataDir: tmpData,
+    targetUrl: 'http://127.0.0.1:18510',
+  });
+  const handler = (req, res) => bridge.handleHttp(req, res);
+
+  try {
+    const catRes = await invokeHandler(handler, { url: `${API_PREFIX}/downloads?sha256=1` });
+    assert.equal(catRes.status, 200);
+    assert.equal(catRes.body.ok, true);
+    const items = catRes.body.data.items;
+    assert.deepEqual(items.map((x) => x.id), ['android', 'linux', 'windows', 'macos']);
+
+    const androidItem = items.find((x) => x.id === 'android');
+    assert.equal(androidItem.localAvailable, true);
+    assert.equal(androidItem.localUrl, `${API_PREFIX}/downloads/android`);
+    assert.equal(androidItem.localSize, fakeApk.length);
+    assert.equal(androidItem.sha256, expectedSha);
+
+    const linuxItem = items.find((x) => x.id === 'linux');
+    assert.equal(linuxItem.localAvailable, false);
+
+    // Stream local APK
+    const apkRes = await invokeRawHandler(handler, { url: `${API_PREFIX}/downloads/android` });
+    assert.equal(apkRes.status, 200);
+    assert.equal(apkRes.headers['content-type'], 'application/vnd.android.package-archive');
+    assert.match(String(apkRes.headers['content-disposition']), /etdeck-android-arm64\.apk/);
+    assert.deepEqual(apkRes.body, fakeApk);
+
+    // Symlinked linux artifact returns 404
+    const symRes = await invokeHandler(handler, { url: `${API_PREFIX}/downloads/linux` });
+    assert.equal(symRes.status, 404);
+
+    // Update download config with mirror + custom Android URL
+    const cfgRes = await invokeHandler(handler, {
+      method: 'PUT',
+      url: `${API_PREFIX}/downloads/config`,
+      body: {
+        releaseRepo: 'acme/custom-easytier',
+        releaseTag: 'v0.2.0',
+        mirrorUrl: 'https://mirror.example.com/',
+        downloads: {
+          android: 'https://cdn.example.com/etdeck-android-arm64.apk',
+        },
+      },
+    });
+    assert.equal(cfgRes.status, 200);
+    const nextAndroid = cfgRes.body.data.items.find((x) => x.id === 'android');
+    const nextWindows = cfgRes.body.data.items.find((x) => x.id === 'windows');
+    assert.equal(nextAndroid.downloadUrl, 'https://cdn.example.com/etdeck-android-arm64.apk');
+    assert.equal(
+      nextWindows.downloadUrl,
+      'https://mirror.example.com/https://github.com/acme/custom-easytier/releases/download/v0.2.0/etdeck-bundle-windows-amd64.zip',
+    );
+
+    // Reject javascript: custom URL and non-https mirror
+    const badProto = await invokeHandler(handler, {
+      method: 'PUT',
+      url: `${API_PREFIX}/downloads/config`,
+      body: { downloads: { android: 'javascript:alert(1)' } },
+    });
+    assert.equal(badProto.status, 400);
+
+    const badMirror = await invokeHandler(handler, {
+      method: 'PUT',
+      url: `${API_PREFIX}/downloads/config`,
+      body: { mirrorUrl: 'http://insecure.example.com/' },
+    });
+    assert.equal(badMirror.status, 400);
+  } finally {
+    bridge.dispose();
+    fs.rmSync(tmpPlugin, { recursive: true, force: true });
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});

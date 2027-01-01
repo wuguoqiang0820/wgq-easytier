@@ -96,6 +96,19 @@ func (s *Server) validLocalAuth(r *http.Request) bool {
 	return false
 }
 
+func (s *Server) validDownloadCookieAuth(r *http.Request) bool {
+	if s.validLocalAuth(r) {
+		return true
+	}
+	if r.Method != http.MethodGet {
+		return false
+	}
+	if c, err := r.Cookie(csrfCookieName); err == nil && c.Value != "" {
+		return subtle.ConstantTimeCompare([]byte(c.Value), []byte(s.csrfToken)) == 1
+	}
+	return false
+}
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 1. Block DNS rebinding unless explicitly bound with --allow-remote
 	if !s.allowRemote && !isLoopbackHost(r.Host) {
@@ -119,8 +132,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		// 3. Authenticate all /api/v1/* endpoints except unauthenticated liveness check /api/v1/health
+		isArtifactDownload := r.Method == http.MethodGet &&
+			strings.HasPrefix(r.URL.Path, "/api/v1/downloads/") &&
+			r.URL.Path != "/api/v1/downloads/config"
 		if !(r.Method == http.MethodGet && r.URL.Path == "/api/v1/health") {
-			if !s.validLocalAuth(r) {
+			authed := s.validLocalAuth(r)
+			if !authed && isArtifactDownload {
+				authed = s.validDownloadCookieAuth(r)
+			}
+			if !authed {
 				writeErr(w, http.StatusUnauthorized, "缺少有效的本地控制台认证令牌（请刷新页面或通过 X-Etdeck-Token 鉴权）")
 				return
 			}
@@ -138,10 +158,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) routes() {
-	// Health & local settings
+	// Health, local settings & cross-platform client download center
 	s.mux.HandleFunc("GET /api/v1/health", s.handleHealth)
 	s.mux.HandleFunc("GET /api/v1/settings", s.handleGetSettings)
 	s.mux.HandleFunc("PUT /api/v1/settings", s.handlePutSettings)
+	s.mux.HandleFunc("GET /api/v1/downloads", s.handleGetDownloads)
+	s.mux.HandleFunc("PUT /api/v1/downloads/config", s.handlePutDownloadsConfig)
+	s.mux.HandleFunc("GET /api/v1/downloads/{platform}", s.handleDownloadLocalArtifact)
 
 	// SSH key inspect, scan, deploy, SSH-only admin register, SSH uninstall
 	s.mux.HandleFunc("POST /api/v1/ssh/key-info", s.handleKeyInfo)

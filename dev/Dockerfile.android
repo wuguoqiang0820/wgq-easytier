@@ -1,0 +1,71 @@
+# Standalone reproducible Android arm64-v8a APK build image for wgq-easytier (ETDeck Android)
+# Includes: Rust 1.95 (matching easytier/rust-toolchain.toml) + aarch64-linux-android + cargo-ndk
+#           + mold + protoc + libprotobuf-dev + JDK 17 + Android SDK 35 + NDK r28c + Gradle 8.10.2
+FROM ubuntu:24.04
+
+ARG DEBIAN_FRONTEND=noninteractive
+ARG RUST_VERSION=1.95.0
+ARG CARGO_NDK_VERSION=3.5.4
+ARG GRADLE_VERSION=8.10.2
+ARG ANDROID_CMDLINE_TOOLS_REV=11076708
+ARG ANDROID_COMPILE_SDK=35
+ARG ANDROID_BUILD_TOOLS=35.0.0
+ARG ANDROID_NDK_VERSION=28.2.13676358
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    git \
+    unzip \
+    zip \
+    pkg-config \
+    build-essential \
+    clang \
+    libclang-dev \
+    mold \
+    protobuf-compiler \
+    libprotobuf-dev \
+    openjdk-17-jdk-headless \
+    binutils \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64 \
+    RUSTUP_HOME=/opt/rustup \
+    CARGO_HOME=/opt/cargo \
+    ANDROID_HOME=/opt/android-sdk \
+    ANDROID_SDK_ROOT=/opt/android-sdk \
+    ANDROID_NDK_HOME=/opt/android-sdk/ndk/${ANDROID_NDK_VERSION} \
+    ANDROID_NDK_ROOT=/opt/android-sdk/ndk/${ANDROID_NDK_VERSION} \
+    NDK_HOME=/opt/android-sdk/ndk/${ANDROID_NDK_VERSION} \
+    GRADLE_HOME=/opt/gradle/gradle-${GRADLE_VERSION} \
+    PATH=/opt/gradle/gradle-${GRADLE_VERSION}/bin:/opt/android-sdk/cmdline-tools/latest/bin:/opt/android-sdk/platform-tools:/opt/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+# Rust toolchain + Android arm64 target + cargo-ndk
+RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "${RUST_VERSION}" \
+    && rustup target add aarch64-linux-android \
+    && cargo install cargo-ndk --version "${CARGO_NDK_VERSION}" --locked \
+    && chmod -R a+rX /opt/rustup /opt/cargo
+
+# Android SDK cmdline-tools, platform 35, build-tools 35.0.0, NDK r28c
+RUN mkdir -p /opt/android-sdk/cmdline-tools \
+    && curl -fsSL "https://dl.google.com/android/repository/commandlinetools-linux-${ANDROID_CMDLINE_TOOLS_REV}_latest.zip" \
+        -o /tmp/cmdline-tools.zip \
+    && unzip -q /tmp/cmdline-tools.zip -d /opt/android-sdk/cmdline-tools \
+    && mv /opt/android-sdk/cmdline-tools/cmdline-tools /opt/android-sdk/cmdline-tools/latest \
+    && rm -f /tmp/cmdline-tools.zip \
+    && yes | sdkmanager --licenses >/dev/null || true \
+    && sdkmanager \
+        "platform-tools" \
+        "platforms;android-${ANDROID_COMPILE_SDK}" \
+        "build-tools;${ANDROID_BUILD_TOOLS}" \
+        "ndk;${ANDROID_NDK_VERSION}" \
+    && chmod -R a+rX /opt/android-sdk
+
+# Pre-install Gradle binary so builds need no extra wrapper jar download
+RUN mkdir -p /opt/gradle \
+    && curl -fsSL "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip" -o /tmp/gradle.zip \
+    && unzip -q /tmp/gradle.zip -d /opt/gradle \
+    && rm -f /tmp/gradle.zip \
+    && chmod -R a+rX /opt/gradle
+
+WORKDIR /workspace

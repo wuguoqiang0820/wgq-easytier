@@ -21,8 +21,10 @@
 | `internal/easytier/` | EasyTier v2.7+ TOML 渲染与校验、插件内置离线二进制加载（`bin/bundled/`）、`easytier-cli -o json` 拓扑解析、本地子进程托管 |
 | `internal/sshx/` | SSH/SFTP 客户端（支持密码、`.pem`/OpenSSH/PKCS#8 私钥、TOFU `known_hosts`、sudo 提权） |
 | `internal/app/` | 客户端业务编排与 30 秒后台配置/密钥自动热同步 |
-| `internal/web/` | 内置离线 Web 控制台（共享内网、SSH 远程部署、SSH 注册管理员、服务器与成员管理） |
-| `dsh/` | 轻量零启动成本 DSH Web 插件桥接层（剥离 DSH 鉴权头，完全独立登录） |
+| `internal/web/` | 内置离线 Web 控制台（共享内网、SSH 远程部署、SSH 注册管理员、服务器与成员管理、跨平台客户端下载中心） |
+| `dsh/` | 轻量零启动成本 DSH Web 插件桥接层（剥离 DSH 鉴权头，完全独立登录，内置跨平台客户端下载与本机 APK 直下） |
+| `android/` | 原生 Kotlin + Jetpack Compose Android (`arm64-v8a`) 客户端（`easytier-android-jni`、TOFU TLS、TUN 全网互通 & No-TUN `22118` 远控转发、固定 IP 租约管理、30 秒密钥热同步） |
+| `dev/Dockerfile.android` | 独立可复现的 Android `arm64-v8a` 构建镜像定义（Rust 1.95 + NDK + SDK 35 + Gradle） |
 | `docs/architecture.md` | 架构设计与 EasyTier 二次开发演进说明 |
 
 ## 快速开始
@@ -34,6 +36,13 @@ chmod +x ./scripts/build-all.sh
 ./scripts/build-all.sh ./dist
 ```
 该脚本会编译 `./bin/etdeck` 并自动将 `linux/amd64` 与 `linux/arm64` 的 `easytier-core`、`easytier-cli` 与 `etdeck` 打包至 `./bin/bundled/` 内置在插件中，运行时与 SSH 部署全程无需联网下载。
+
+### 1.1 编译 Android (`arm64-v8a`) 正式签名 APK
+
+```bash
+./scripts/build-android.sh ./dist
+```
+该脚本通过 Docker 交叉编译 `easytier-android-jni`（`libeasytier_android_jni.so`），运行 Kotlin 单元测试并打包签名输出至 `./dist/etdeck-android-arm64.apk`（首次会自动在 `~/.etdeck/android-release.keystore` 生成持久化签名密钥，保证后续版本可覆盖升级）。构建完成后，DSH 插件与独立 Web 控制台的 **「客户端下载」** 标签页会自动识别为 **「本机已有包」**，支持本机直下、SHA-256 校验、自定义镜像覆写及生成不含密码的 `etdeck://connect?...` 手机快捷接入配置码。
 
 ### 2. 启动本地 Web 控制台
 

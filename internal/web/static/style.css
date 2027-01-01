@@ -193,3 +193,36 @@ html, body {
 .et-flow-pill-txt.is-ctrl { fill: var(--wb-brand); }
 .et-flow-pill-txt.is-data { fill: var(--wb-ok); }
 .et-flow-pill-txt.is-idle { fill: var(--wb-text-2); }
+
+.et-dl-card {
+  border: 1px solid var(--wb-card-border);
+  border-radius: var(--wb-radius-lg);
+  padding: 15px 16px;
+  background: var(--wb-card-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.et-dl-card.is-featured {
+  border-color: var(--wb-brand);
+}
+
+.et-dl-url {
+  font-family: var(--wb-mono);
+  font-size: 11px;
+  color: var(--wb-text-2);
+  background: var(--wb-bg);
+  border: 1px solid var(--wb-border-1);
+  border-radius: var(--wb-radius-xs);
+  padding: 7px 9px;
+  word-break: break-all;
+}
+
+.et-dl-sha {
+  font-family: var(--wb-mono);
+  font-size: 11px;
+  color: var(--wb-text-2);
+  word-break: break-all;
+}

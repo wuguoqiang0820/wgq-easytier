@@ -1,0 +1,173 @@
+name: Build & Publish ETDeck Android APK
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional existing/target Release tag to attach APK (e.g. v0.2.2)'
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Resolve and validate build version / tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_FULL: ${{ github.ref }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          RELEASE_TAG=""
+          if [ -n "$INPUT_TAG" ]; then
+            if ! printf '%s' "$INPUT_TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$'; then
+              echo "ERROR: invalid release tag input: $INPUT_TAG" >&2
+              exit 1
+            fi
+            RELEASE_TAG="$INPUT_TAG"
+          elif printf '%s' "$REF_FULL" | grep -Eq '^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$'; then
+            RELEASE_TAG="$REF_NAME"
+          fi
+
+          VER_NAME="0.1.0"
+          VER_CODE="${RUN_NUMBER:-1}"
+          if [ -n "$RELEASE_TAG" ]; then
+            VER_NAME="${RELEASE_TAG#v}"
+            BASE_VER="$(printf '%s' "$VER_NAME" | sed -E 's/^([0-9]+)\.([0-9]+)\.([0-9]+).*/\1 \2 \3/')"
+            read -r MAJ MIN PAT <<< "$BASE_VER"
+            VER_CODE=$(( MAJ * 10000 + MIN * 100 + PAT ))
+            if [ "$VER_CODE" -lt 1 ]; then VER_CODE=1; fi
+          fi
+
+          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "version_name=$VER_NAME" >> "$GITHUB_OUTPUT"
+          echo "version_code=$VER_CODE" >> "$GITHUB_OUTPUT"
+          echo "is_release=$([ -n "$RELEASE_TAG" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.release_tag || github.ref }}
+          persist-credentials: false
+
+      - name: Free runner disk space for Rust LTO + Android NDK
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android/sdk/ndk/* /opt/ghc /usr/local/.ghcup || true
+          df -h
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            mold protobuf-compiler libprotobuf-dev clang libclang-dev pkg-config
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK & NDK r28c
+        uses: android-actions/setup-android@v3
+        with:
+          cmdline-tools-version: '11076708'
+          packages: 'build-tools;35.0.0 ndk;28.2.13676358 platform-tools platforms;android-35'
+
+      - name: Setup Rust toolchain (easytier/rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.95'
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: easytier
+          shared-key: etdeck-android-arm64
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Build libeasytier_android_jni.so (arm64-v8a)
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
+          BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android: --sysroot=${{ env.ANDROID_HOME }}/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot
+        run: |
+          cd easytier/easytier-contrib/easytier-android-jni
+          cargo ndk -t arm64-v8a -p 26 build --release
+          mkdir -p ../../../android/app/src/main/jniLibs/arm64-v8a
+          cp -f ../../target/aarch64-linux-android/release/libeasytier_android_jni.so \
+            ../../../android/app/src/main/jniLibs/arm64-v8a/libeasytier_android_jni.so
+          ls -lh ../../../android/app/src/main/jniLibs/arm64-v8a/libeasytier_android_jni.so
+          readelf -d ../../../android/app/src/main/jniLibs/arm64-v8a/libeasytier_android_jni.so | grep -E 'NEEDED|SONAME' || true
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Decode Android release keystore
+        id: keystore
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          IS_RELEASE: ${{ steps.meta.outputs.is_release }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_B64" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/etdeck-release.keystore"
+            chmod 600 "$RUNNER_TEMP/etdeck-release.keystore"
+            echo "path=$RUNNER_TEMP/etdeck-release.keystore" >> "$GITHUB_OUTPUT"
+          elif [ "$IS_RELEASE" = "true" ]; then
+            echo "ERROR: Tagged releases require ANDROID_KEYSTORE_B64 / ANDROID_KEYSTORE_PASS / ANDROID_KEY_ALIAS secrets so upgrades keep a stable signing key." >&2
+            exit 1
+          fi
+
+      - name: Run Kotlin unit tests & assemble arm64-v8a Release APK
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ steps.keystore.outputs.path }}
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+          REQUIRE_RELEASE_SIGNING: ${{ steps.meta.outputs.is_release == 'true' && '1' || '0' }}
+          VER_NAME: ${{ steps.meta.outputs.version_name }}
+          VER_CODE: ${{ steps.meta.outputs.version_code }}
+        run: |
+          cd android
+          gradle --no-daemon \
+            -PETDECK_VERSION_NAME="$VER_NAME" \
+            -PETDECK_VERSION_CODE="$VER_CODE" \
+            :app:testReleaseUnitTest :app:assembleRelease
+          mkdir -p ../dist
+          cp -f app/build/outputs/apk/release/app-release.apk ../dist/etdeck-android-arm64.apk
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs ../dist/etdeck-android-arm64.apk
+          (cd ../dist && sha256sum etdeck-android-arm64.apk > etdeck-android-arm64.apk.sha256)
+          ls -lh ../dist/etdeck-android-arm64.apk
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: etdeck-android-arm64
+          path: |
+            dist/etdeck-android-arm64.apk
+            dist/etdeck-android-arm64.apk.sha256
+          if-no-files-found: error
+
+      - name: Attach APK to GitHub Release
+        if: steps.meta.outputs.is_release == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.release_tag }}
+          fail_on_unmatched_files: true
+          files: |
+            dist/etdeck-android-arm64.apk
+            dist/etdeck-android-arm64.apk.sha256
